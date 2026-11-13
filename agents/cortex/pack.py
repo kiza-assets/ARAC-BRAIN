@@ -820,8 +820,21 @@ async def _apply_recency_lane(
     return reordered
 
 
+def _render_message_date(m: dict[str, Any]) -> str:
+    """Date source du message (msg_created_at) en AAAA-MM-JJ, sinon « date inconnue ».
+
+    Jamais received_at : c'est la date d'ingestion, pas celle du message.
+    """
+    d = m.get("msg_created_at")
+    if d is None:
+        return "date inconnue"
+    if hasattr(d, "strftime"):
+        return d.strftime("%Y-%m-%d")
+    return str(d)[:10]
+
+
 def _render_message(m: dict[str, Any]) -> str:
-    return f"[id={m['id']}] {m['role']}: {m['content']}"
+    return f"[id={m['id']}] {m['role']} ({_render_message_date(m)}): {m['content']}"
 
 
 def _delta_tokens(
@@ -856,6 +869,7 @@ async def build_pack(
     budget_tokens: int | None = None,
     max_conversations: int = DEFAULT_MAX_CONVERSATIONS,
     count_fn: Callable[[str], int] = count_tokens,
+    exclude_uids: frozenset[str] = frozenset(),
 ) -> dict[str, Any]:
     """Construit le pack du cycle.
 
@@ -899,8 +913,12 @@ async def build_pack(
         # dégrade proprement (« la plus récente DE LA FENÊTRE »), jamais en
         # erreur.
         fetch_limit = max(fetch_limit, _fair_window())
+    # `exclude_uids` : conversations isolées en PARKING (échecs P1 répétés) — écartées de la
+    # sélection de CE pack seulement (fenêtre sur-échantillonnée d'autant), curseurs NON touchés.
     window = await curator_lib_v2.select_eligible_conversations(
-        db, limit=fetch_limit)
+        db, limit=fetch_limit + len(exclude_uids))
+    if exclude_uids:
+        window = [r for r in window if r.get("conversation_uid") not in exclude_uids]
     if source_fair:
         candidates = _interleave_by_source(window)[:max_conversations]
     else:
@@ -1077,6 +1095,7 @@ async def build_pack(
             return "skip"
         remaining -= used
         uid = conv["conversation_uid"]
+        _rendered_set = set(rendered_ids)
         pack_meta.append({
             "conversation_id": conv["id"],
             "uid": uid,
@@ -1107,6 +1126,12 @@ async def build_pack(
             # (géant > budget : l'omission ne prouve rien -> backoff,
             # jamais park).
             "fully_presented": covered_ids[-1] == int(rows[-1]["id"]),
+            # Dates des messages RENDUS (msg_created_at, déjà lu : aucune requête de plus) : le disposant en
+            # tire la date de PREUVE de chaque atome (max sur les message_ids qu'il cite). Ids sans date absents
+            # de la table -> preuve inconnue -> quarantaine `stale_supersede` (prudence).
+            "msg_dates": {int(m["id"]): m["msg_created_at"] for m in rows
+                          if int(m["id"]) in _rendered_set
+                          and m.get("msg_created_at") is not None},
         }
         if strict_boundaries:
             # assemblage fencé — avis de troncature si la tranche est

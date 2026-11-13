@@ -322,6 +322,48 @@ augmenterez quand vous aurez vu trois cycles réussir.**
 Un garde-dépense (`agents/lib/spend_guard.py`) complète l'interrupteur. Armez les deux
 **avant** le premier cycle, pas après la première facture.
 
+### Relecture « portrait » en deux passes, filtre de secrets, date des messages (1.2.0, non publiée)
+
+Trois ajouts du cortex, **tous désactivés par défaut** (options à activer vous-même) :
+
+| Variable | Défaut dans le code | Effet |
+|---|---|---|
+| `ARAC_CORTEX_TWO_PASS` | `0` (absente = désactivé) | Active le mode deux passes : une première passe propose des atomes, une seconde les relit (« portrait ») avant disposition. Implique le filtre de secrets. |
+| `ARAC_CORTEX_SECRET_FILTER` | `0` (absente = désactivé) | Active le filtre de secrets seul : les atomes suspects sont bloqués, les archives et la file de revue sont masquées. Indépendant du mode deux passes. |
+| `ARAC_CORTEX_TWO_PASS_PACK_BUDGET` | `40000` | Budget de tokens d'un pack en mode deux passes. |
+| `ARAC_CORTEX_TWO_PASS_MAX_SEC` | `700` | Budget temps des deux passes, borné aussi par `ARAC_MAX_AI_RUNTIME_SECONDS`. |
+
+Les valeurs de ces deux derniers réglages sont celles **du code**, pas une recommandation :
+elles se règlent à l'usage. Un cas d'activation : positionner `ARAC_CORTEX_TWO_PASS=1` dans
+l'environnement du service du curateur, puis redémarrer ce service. Ce dépôt ne fournit
+aucun fichier d'environnement ni *drop-in* systemd qui l'active.
+
+Deux gardes sont actives **quel que soit le mode** (une ou deux passes, filtre ou non) : parking avec reprise différée des conversations
+dont les quarantaines se répètent ou dont le contrat plante
+(`ARAC_CORTEX_P1_QUARANTINE_PARK_AFTER`, `ARAC_CORTEX_P1_FAIL_PARK_AFTER`,
+`ARAC_CORTEX_P1_PARK_TTL_SEC`, `ARAC_CORTEX_P1_BACKOFF_BASE_SEC`) et refus d'un
+remplacement fondé sur une preuve plus ancienne que celle de l'atome en place.
+
+Trois réglages annexes : `ARAC_CORTEX_SUPERSEDE_REVIEW` (défaut `0` ; à `1`, tout remplacement
+à valeur différente part en file de revue), `ARAC_CORTEX_START_TIMEOUT_SEC` (défaut `1200`,
+à aligner sur le délai de démarrage du service du curateur) et `ARAC_CORTEX_DISPOSE_MARGIN_SEC`
+(défaut `180`, minimum `180` : temps réservé à la disposition après le dernier appel au modèle).
+
+**Date des messages — pour tous les utilisateurs, drapeaux ou non.** Le rendu des messages
+dans le pack porte désormais leur date source (`AAAA-MM-JJ`) ou, à défaut, « date inconnue »
+(jamais la date d'ingestion). Ce changement n'est pas derrière un drapeau : il modifie le
+texte envoyé au modèle même si les deux modes ci-dessus restent à 0.
+
+**Rejeu à blanc.** `tools/two_pass_dry_replay.py` construit des packs réels en lecture
+seule (DSN dans `DATABASE_URL_READONLY`, ou fichier désigné par `ARAC_REPLAY_RO_DSN_FILE`)
+et n'écrit rien. Avec `--dry-run`, il ne lance aucun modèle. **Sans `--dry-run`, il lance
+deux `claude` par pack et dépense votre abonnement** ; `python tools/two_pass_dry_replay.py --help`
+liste les options.
+
+**Statut : écrit, non exercé.** Seule la suite de tests hermétique (avec des substituts du
+modèle, du garde-dépense et de la base) a tourné. Ni `claude` réel ni base réelle n'ont servi
+à ce mode : le chemin de bout en bout n'a pas été exercé.
+
 ---
 
 ## 6. L'API

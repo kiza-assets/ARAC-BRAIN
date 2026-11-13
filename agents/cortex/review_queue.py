@@ -30,6 +30,9 @@ import logging
 import re
 from typing import Any
 
+import os
+
+from agents.cortex import secret_filter
 from agents.lib.log_capture import mask_secrets
 from app.journal import raison
 
@@ -76,6 +79,18 @@ def _log(event: str, **fields: Any) -> None:
     logger.info(json.dumps({"event": event, **fields}, ensure_ascii=False, default=str))
 
 
+def _env_on(name: str) -> bool:
+    return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def secret_filter_enabled() -> bool:
+    """Filtre de secrets (blocage des atomes suspects + masquage des archives/revues) :
+    `ARAC_CORTEX_SECRET_FILTER` (défaut 0), INDÉPENDANT du choix une/deux passes — le retour
+    arrière vers une seule passe garde la protection. `ARAC_CORTEX_TWO_PASS=1` l'implique encore
+    (déploiement existant), mais n'est plus nécessaire."""
+    return _env_on("ARAC_CORTEX_SECRET_FILTER") or _env_on("ARAC_CORTEX_TWO_PASS")
+
+
 def _sanitize(value: Any) -> Any:
     """Masque les secrets (`agents.lib.log_capture.mask_secrets`) puis tronque
     à `_MAX_STR_CHARS`, récursivement sur tout `str` d'une structure JSON
@@ -83,6 +98,10 @@ def _sanitize(value: Any) -> Any:
     reste lisible pour la revue) — masque et borne seulement.
     """
     if isinstance(value, str):
+        if secret_filter_enabled():
+            # Filtre de secrets actif : secrets (codes d'accès...) masqués dans TOUTE ligne de revue,
+            # quel que soit le chemin (policy_skip, kept_lower_confidence, coverage_omitted...).
+            value = secret_filter.mask(value)
         return _mask_emails(mask_secrets(value))[:_MAX_STR_CHARS]
     if isinstance(value, dict):
         return {k: _sanitize(v) for k, v in value.items()}

@@ -25,12 +25,26 @@ import re
 import unicodedata
 from typing import Any
 
+from agents.cortex import secret_filter
+
 logger = logging.getLogger("arac.cortex.contract")
 
 
 def _env_flag(name: str) -> bool:
     """Flag env PUR, lu à CHAQUE appel (armement au déploiement systemd)."""
     return os.environ.get(name, "").strip().lower() in ("1", "true", "yes", "on")
+
+
+# Seul alias de kind toléré (mode deux passes) : `preference` (observé en essai) -> `note`. Tout autre kind
+# hors liste (réservés `agent_message`/`validation`/`delivery`, faute de frappe, chaîne arbitraire)
+# reste REJETÉ comme avant : aucune normalisation générale.
+_KIND_ALIASES: dict[str, str] = {"preference": "note"}
+
+
+def _kind_fallback_enabled() -> bool:
+    """D4 — alias explicite `preference` -> `note` : armé avec le mode deux passes
+    (ARAC_CORTEX_TWO_PASS). Flag 0 = `kind_forbidden` comme avant."""
+    return _env_flag("ARAC_CORTEX_TWO_PASS")
 
 
 def _runref_lenient_enabled() -> bool:
@@ -95,6 +109,17 @@ def _dedup_uid_strict_enabled() -> bool:
 
 def _log(event: str, **kw: Any) -> None:
     logger.info(json.dumps({"event": event, **kw}, ensure_ascii=False, default=str))
+
+
+def _diag_repr(value: object) -> str:
+    """Rendu d'une valeur venue du LLM dans un message de diagnostic (erreurs de contrat -> reçu,
+    journal) : repr borné ; si le filtre de secrets y trouve quoi que ce soit, EMPREINTE seulement
+    (`<redacted>`, sans empreinte) — un secret glissé dans `kind`/`key`/`scope` n'est jamais recopié."""
+    if isinstance(value, str) and secret_filter.detect(value):
+        return "<redacted>"  # AUCUNE empreinte : un hash d'un secret court se retrouve par énumération
+    if isinstance(value, str) and len(value) > 200:
+        return f"<trop-long:{len(value)}>"
+    return repr(value)
 
 
 def _sha8(value: object) -> str:
@@ -850,12 +875,22 @@ def _validate_atom(
     errors.extend(f"{prefix}.unknown_field:{field}" for field in sorted(unknown))
 
     kind = atom.get("kind")
-    if kind not in ALLOWED_KINDS:
-        errors.append(f"{prefix}.kind_forbidden:{kind!r}")
+    # Type d'abord : un `kind` non hashable (liste, dict) levait TypeError sur `in frozenset`.
+    if not isinstance(kind, str) or kind not in ALLOWED_KINDS:
+        if isinstance(kind, str) and kind in _KIND_ALIASES and _kind_fallback_enabled():
+            # Alias explicite (`preference` observé en essai, mode deux passes) : normalisé en
+            # `note` plutôt que de quarantiner le run entier. Journal = code + empreinte, jamais
+            # le kind brut.
+            _log("cortex.contract.kind_normalized", code="kind_normalized",
+                 run_ref=run_ref, conversation_uid=conv_uid, atom_path=prefix,
+                 raw_sha8=_sha8(kind), normalized=_KIND_ALIASES[kind])
+            kind = _KIND_ALIASES[kind]
+        else:
+            errors.append(f"{prefix}.kind_forbidden:{_diag_repr(kind)}")
 
     scope = atom.get("scope")
     if not isinstance(scope, str) or not scope.strip():
-        errors.append(f"{prefix}.scope_invalid:{scope!r}")
+        errors.append(f"{prefix}.scope_invalid:{_diag_repr(scope)}")
 
     key = atom.get("key")
     if not isinstance(key, str) or not _KEY_PATTERN.match(key):
@@ -877,7 +912,7 @@ def _validate_atom(
             if normalized_keys is not None:
                 normalized_keys.add(normalized)
         else:
-            errors.append(f"{prefix}.key_invalid:{key!r}")
+            errors.append(f"{prefix}.key_invalid:{_diag_repr(key)}")
 
     value = atom.get("value")
     if not isinstance(value, str) or not value or len(value) > _VALUE_MAX_LEN:

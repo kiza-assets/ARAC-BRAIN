@@ -18,11 +18,65 @@ Rubriques employées : **Ajouté**, **Modifié**, **Corrigé**, **Retiré**, **S
 
 > **Les numéros de ce journal ne sont pas tous ceux de `pyproject.toml`.** La version
 > **1.0.0** a été publiée (étiquette du 2026-08-14) et `pyproject.toml` porte désormais le
-> numéro de la version courante (1.1.0). Les entrées **0.1.x** ci-dessous, plus anciennes,
+> numéro de la version courante (1.2.0, non publiée). Les entrées **0.1.x** ci-dessous, plus anciennes,
 > numérotent en revanche des **lots de travail** antérieurs à cette publication, pas des
 > versions : elles n'ont jamais été publiées sous ces numéros. C'est dit ici pour qu'un lecteur qui compare
 > les deux et trouve un écart sache lequel des deux ment — aucun : ils ne comptent pas la
 > même chose.
+
+---
+
+## [1.2.0] — non publiée
+
+Lot **relecture « portrait » en deux passes et filtre de secrets**. Notes de version : [`docs/RELEASE-NOTES-1.2.0.md`](docs/RELEASE-NOTES-1.2.0.md). Réglages :
+[`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) section 5. Report à la main d'un delta
+développé ailleurs ; **seule la suite de tests hermétique (substituts du modèle, du
+garde-dépense et de la base) a tourné : aucun `claude` réel, aucune base**. Tout ce qui suit
+est donc **écrit, non exercé** pour le chemin de bout en bout.
+
+### Ajouté
+
+- **Mode deux passes** du cortex (`ARAC_CORTEX_TWO_PASS`, **défaut 0 : opt-in**) : une passe
+  propose, une seconde relit le « portrait ». Réglages `ARAC_CORTEX_TWO_PASS_PACK_BUDGET`
+  (défaut 40000) et `ARAC_CORTEX_TWO_PASS_MAX_SEC` (défaut 700). Écrit, non exercé.
+- **Filtre de secrets** (`agents/cortex/secret_filter.py`, `ARAC_CORTEX_SECRET_FILTER`,
+  **défaut 0 : opt-in** ; le mode deux passes l'implique) : blocage des atomes suspects,
+  masquage des archives et de la file de revue. Fixtures de test fabriquées à l'exécution.
+- **Parking** des conversations aux quarantaines répétées ou au contrat qui plante
+  (`ARAC_CORTEX_P1_*`), avec reprise différée. Écrit, non exercé.
+- **`tools/two_pass_dry_replay.py`** : rejeu à blanc en lecture seule. `--dry-run` n'appelle
+  aucun modèle ; sans lui, deux `claude` par pack (dépense d'abonnement). Jamais lancé sur
+  une base réelle.
+- Tests hermétiques : `test_cortex_cycle`, `test_cortex_two_pass`,
+  `test_cortex_relecture_portrait`, `test_cortex_correctifs_portrait`,
+  `test_cortex_correctifs_quarantaine`, `test_secret_filter`, `test_two_pass_dry_replay`.
+
+### Modifié
+
+- **Le rendu des messages inclut leur date pour tous les utilisateurs**, drapeaux à 0 compris :
+  `AAAA-MM-JJ` (date source du message) ou « date inconnue ». Le texte envoyé au modèle change
+  donc à la mise à jour.
+- **Garde temporelle** à l'application d'un remplacement : refusé si sa preuve est plus
+  ancienne que celle de l'atome en place.
+- Un crash du contrat est journalisé ainsi : filtre actif, le message d'erreur est gardé sauf
+  s'il contient un secret (remplacé par « redacted ») ; filtre inactif, seul le type de
+  l'exception est journalisé.
+
+### Sécurité
+
+- Le filtre de secrets ci-dessus ; **désactivé par défaut**, il ne protège que si vous
+  l'activez.
+
+### Connu et non résolu
+
+- **Non reporté** de la version d'origine : mode drain, quota, authentification et
+  préflight du curateur, durée de vie configurable du verrou de cycle ; le garde-dépense
+  public ne reçoit pas d'estimation par éléments (`est_items`). Les tests de ces points ne
+  sont pas portés.
+- Trois tests dépendent d'une base de test et se déclarent ignorés sans
+  `DATABASE_URL_APP_TEST` / `DATABASE_URL_ADMIN_TEST` (deux dans `test_cortex_cycle.py`, un dans
+  `test_digestion_review_queue.py`, déjà ignoré ainsi en 1.1.0).
+- `ruff` n'a pas été lancé sur le nouveau code (absent du venv).
 
 ---
 

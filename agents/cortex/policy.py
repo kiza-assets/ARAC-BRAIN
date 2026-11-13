@@ -43,6 +43,9 @@ assert frozenset(THRESHOLDS) == ALLOWED_KINDS, (
 
 _MAX_TAGS = 8
 _CURATOR_TAG = "curator"
+# Tags à ne JAMAIS perdre lors d'un remplacement / d'une confirmation : `pierre-angulaire`
+# (doctrine, l'API la protège aussi) et `sensible` (marquage de donnée sensible exigé par le propriétaire des données).
+PROTECTED_TAGS: frozenset[str] = frozenset({"pierre-angulaire", "sensible"})
 _ALERT_KIND = "alert"
 _DECISION_KIND = "decision"
 
@@ -138,3 +141,30 @@ def normalize_value(v: str) -> str:
     nfc = unicodedata.normalize("NFC", v)
     folded = nfc.casefold()
     return _WHITESPACE_RE.sub(" ", folded).strip()
+
+
+def merge_tags(existing: list[str] | None, candidate: list[str] | None,
+               *, limit: int = _MAX_TAGS) -> list[str]:
+    """Union MAÎTRISÉE des tags d'un atome en place (`existing`) et du candidat (`candidate`).
+
+    - tous les tags existants sont conservés (jamais de perte, `pierre-angulaire` comprise) ;
+    - le tag réservé `curator` du candidat n'est pas ajouté (provenance, pas un tag de contenu) ;
+    - les tags PROTÉGÉS du candidat (`sensible`...) sont toujours ajoutés : s'il n'y a plus de place,
+      le dernier tag non protégé existant leur cède la sienne ;
+    - les autres tags du candidat ne sont ajoutés que s'il reste de la place (`limit`, jamais en
+      dessous du nombre de tags déjà présents : on ne rogne pas l'existant).
+    """
+    old = list(dict.fromkeys(t for t in (existing or []) if isinstance(t, str)))
+    cand = [t for t in dict.fromkeys(candidate or []) if isinstance(t, str) and t != _CURATOR_TAG]
+    cap = max(limit, len(old))
+    out = list(old)
+    for t in (x for x in cand if x in PROTECTED_TAGS and x not in out):
+        if len(out) >= cap:
+            idx = [i for i, x in enumerate(out) if x not in PROTECTED_TAGS]
+            if idx:
+                out.pop(idx[-1])
+        out.append(t)
+    for t in (x for x in cand if x not in PROTECTED_TAGS and x not in out):
+        if len(out) < cap:
+            out.append(t)
+    return out

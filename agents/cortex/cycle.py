@@ -25,7 +25,9 @@ import hashlib
 import json
 import logging
 import os
+import re
 import sys
+import time
 from datetime import datetime, timezone
 from typing import Any
 from zoneinfo import ZoneInfo
@@ -39,10 +41,14 @@ from app.journal import installer_garde_journal, raison  # noqa: E402
 from agents.lib import paid_ai_flag  # noqa: E402
 from agents.lib import runner_lock  # noqa: E402
 
-from agents.cortex import contract, dispose, review_queue, value_gate  # noqa: E402
+from agents.cortex import contract, dispose, review_queue, secret_filter, value_gate  # noqa: E402
 from agents.cortex.review_queue import PLACEHOLDER_SCOPE  # noqa: E402
 from agents.cortex import pack as pack_mod  # noqa: E402
 from agents.cortex.prompt import (  # noqa: E402
+    CORTEX_PASS1_SYSTEM_PROMPT,
+    CORTEX_PASS1_USER_TEMPLATE,
+    CORTEX_PASS2_SYSTEM_PROMPT,
+    CORTEX_PASS2_USER_TEMPLATE,
     CORTEX_SYSTEM_PROMPT,
     CORTEX_USER_TEMPLATE,
 )
@@ -235,6 +241,10 @@ _OBSERVED_FLAGS = (
     # absence ici laissait ouvert, pour le seul flag de disposition réellement
     # actif pendant le soak, le trou que R2 était censé fermer.
     "ARAC_DISPOSE_COVERAGE_V2",
+    # Filtre de secrets découplé du mode deux passes + mode deux passes lui-même :
+    # le retour arrière (une passe) doit rester démontrable dans le journal d'armement.
+    "ARAC_CORTEX_SECRET_FILTER",
+    "ARAC_CORTEX_TWO_PASS",
 )
 # Compteurs de fidélité produits par `contract.validate_document` (clés
 # ABSENTES quand rien n'a été toléré/réparé -> aucun bruit flag OFF).
@@ -340,6 +350,395 @@ def resolve_slot(now_utc: datetime | None = None) -> tuple[str, str]:
         return "manual", manuel
     trig = meilleur[1]
     return trig, f"{trig}@{now.strftime('%Y-%m-%d')}"
+
+
+# ---------------------------------------------------------------------------
+# Mode DEUX PASSES (ARAC_CORTEX_TWO_PASS, défaut 0 = comportement inchangé).
+# Passe 1 (variante A) -> passe 2 (révision B3, candidat = stdout brut de la
+# passe 1) -> validate_document -> dispose. Jamais de dispose de la passe 1
+# SEULE, sauf REPLI : si la passe 2 échoue après une passe 1 valide, on dispose
+# la passe 1 (trace `two_pass_fallback`) — le curseur avance, aucune re-dépense.
+# ---------------------------------------------------------------------------
+_TWO_PASS_EST1_MAX = 80_000          # passe 1 estimée >= 80 k : pack refusé
+_TWO_PASS_P2_OVERHEAD = 15_000       # système passe 2 + gabarit, au-delà de la passe 1
+_TWO_PASS_CANDIDATE_MAX_TOKENS = 10_000  # taille max projetée du candidat (passe 1 -> passe 2)
+_TWO_PASS_P2_MIN_REMAINING_SEC = 300     # la passe 2 ne démarre que s'il reste >= 300 s
+_TWO_PASS_PACK_BUDGET_DEFAULT = 40_000
+_TWO_PASS_MAX_SEC_DEFAULT = 700      # budget temps des 2 passes ; borné aussi par ARAC_MAX_AI_RUNTIME_SECONDS (900)
+
+# Échéances ABSOLUES du run. Le run démarre à l'entrée de `run_cycle` (préparation
+# comprise : registre projet, liens, préflight, pack) ; systemd le tue à TimeoutStartSec (1200) et
+# SpendGuard refuse tout spawn passé `max_runtime_sec` depuis `open_run`. Chaque spawn reçoit donc
+# MIN(temps restant avant l'échéance systemd − marge de disposition, temps restant du plafond du
+# guard) : jamais un timeout qui dépasse ce qui reste, et la disposition garde sa marge.
+_START_TIMEOUT_SEC_DEFAULT = 1200    # = TimeoutStartSec de arac-curator-batch.service
+_DISPOSE_MARGIN_SEC_DEFAULT = 180    # réservé à la disposition + alertes après le dernier spawn
+_P1_MIN_REMAINING_SEC = 120          # sous ce reste, aucune passe 1 n'est lancée
+_P1_MAX_SELECTION_ROUNDS = 8         # reconstructions max du pack (réduction / exclusion de tranches parquées)
+
+
+def _int_env(name: str, default: int) -> int:
+    raw = os.environ.get(name, "").strip()
+    try:
+        val = int(raw) if raw else default
+    except ValueError:
+        return default
+    return val if val > 0 else default
+
+
+def _two_pass_pack_budget() -> int:
+    return _int_env("ARAC_CORTEX_TWO_PASS_PACK_BUDGET", _TWO_PASS_PACK_BUDGET_DEFAULT)
+
+
+def _two_pass_max_sec() -> int:
+    return _int_env("ARAC_CORTEX_TWO_PASS_MAX_SEC", _TWO_PASS_MAX_SEC_DEFAULT)
+
+
+def _two_pass_time_budget(guard) -> int:
+    """Budget temps TOTAL des deux passes = la plus petite de ARAC_CORTEX_TWO_PASS_MAX_SEC
+    et de ARAC_MAX_AI_RUNTIME_SECONDS (garde du run) : jamais de dépassement de l'une ou l'autre."""
+    cap = getattr(getattr(guard, "config", None), "max_runtime_sec", None)
+    budget = _two_pass_max_sec()
+    return min(budget, int(cap)) if cap else budget
+
+
+def _run_deadline(t_run0: float, t_open: float, guard) -> float:
+    """Échéance ABSOLUE (horloge monotonic) au-delà de laquelle aucun spawn ne doit courir :
+    le plus tôt de (début du run + TimeoutStartSec − marge de disposition >= 180 s) et
+    (ouverture du run par le guard + `max_runtime_sec`)."""
+    margin = max(_DISPOSE_MARGIN_SEC_DEFAULT, _int_env("ARAC_CORTEX_DISPOSE_MARGIN_SEC", _DISPOSE_MARGIN_SEC_DEFAULT))
+    systemd_deadline = t_run0 + _int_env("ARAC_CORTEX_START_TIMEOUT_SEC", _START_TIMEOUT_SEC_DEFAULT) - margin
+    cap = getattr(getattr(guard, "config", None), "max_runtime_sec", None)
+    return min(systemd_deadline, t_open + int(cap)) if cap else systemd_deadline
+
+
+def _two_pass_gate(guard, est1: int, n_items: int):
+    """Garde AVANT la passe 1 : jamais de passe 1 payée sans place pour la passe 2.
+    Projection passe 2 = est1 + 15 k + taille max candidat ; refus -> skip propre."""
+    if est1 >= _TWO_PASS_EST1_MAX:
+        return sg.Decision(False, "two_pass_pack_too_large",
+                           f"passe 1 estimée {est1} >= {_TWO_PASS_EST1_MAX} tokens.",
+                           {"est1": est1})
+    est2_proj = est1 + _TWO_PASS_P2_OVERHEAD + _TWO_PASS_CANDIDATE_MAX_TOKENS
+    gate = guard.before_spawn(est1 + est2_proj)
+    if not gate.allowed:
+        return gate
+    # Deux spawns : le plafond spawns/jour doit laisser la place à la passe 2.
+    snapshot = getattr(getattr(guard, "ledger", None), "snapshot", None)
+    if callable(snapshot):
+        snap = snapshot(datetime.now(timezone.utc))
+        max_spawns = getattr(getattr(guard, "config", None), "max_spawns_per_day", None)
+        if max_spawns is not None and int(snap.get("spawns", 0)) + 2 > int(max_spawns):
+            return sg.Decision(False, "daily_spawns_exhausted",
+                               f"2 spawns requis ({snap.get('spawns')}+2>{max_spawns}).")
+    return gate
+
+
+def _redact_atom(atom: Any, index: int | None = None, conversation_index: int | None = None) -> Any:
+    """Atome d'une sortie LLM destinée à une archive : suspect (contrôle STRUCTUREL, champs reliés) ->
+    métadonnées + INDICES de position (conversation, atome) seulement. Le `conversation_uid` écrit par
+    le modèle n'est PAS recopié : non validé contre le pack (l'archive précède la validation), il peut
+    porter un secret. Aucune empreinte."""
+    patterns = secret_filter.detect_atom(atom)
+    if patterns:
+        meta = dispose.suspect_metadata(atom, patterns, atom_index=index)
+        if conversation_index is not None:
+            meta["conversation_index"] = conversation_index
+        return meta
+    return _mask_json_value(atom)
+
+
+def _mask_json_value(node: Any, conversation_index: int | None = None) -> Any:
+    if isinstance(node, str):
+        return secret_filter.mask(node)
+    if isinstance(node, dict):
+        out: dict[str, Any] = {}
+        for k, v in node.items():
+            if k == "atoms" and isinstance(v, list):
+                out[k] = [_redact_atom(a, i, conversation_index) for i, a in enumerate(v)]
+            elif k == "conversations" and isinstance(v, list):
+                out[k] = [_mask_json_value(c, ci) for ci, c in enumerate(v)]
+            else:
+                out[k] = _mask_json_value(v)
+        return out
+    if isinstance(node, list):
+        return [_mask_json_value(v) for v in node]
+    return node
+
+
+def _mask_json_safe(text: str) -> str:
+    """Masque les secrets d'un stdout SANS casser son JSON : si un objet/tableau JSON
+    parseable s'y trouve, on parse, redige les atomes suspects (métadonnées + empreintes), masque
+    chaque autre chaîne, re-sérialise ; le texte autour est masqué à part. Sinon masque « lâche »
+    qui détecte à travers la structure JSON mais ne traverse jamais un guillemet."""
+    candidates = [(0, len(text))]
+    for opener, closer in (("{", "}"), ("[", "]")):
+        i, j = text.find(opener), text.rfind(closer)
+        if 0 <= i < j:
+            candidates.append((i, j + 1))
+    for a, b in candidates:
+        try:
+            parsed = json.loads(text[a:b])
+        except ValueError:
+            continue
+        if isinstance(parsed, (dict, list)):
+            return (secret_filter.mask(text[:a])
+                    + json.dumps(_mask_json_value(parsed), ensure_ascii=False)
+                    + secret_filter.mask(text[b:]))
+    return secret_filter.mask_loose(text)
+
+
+def _archive_text(text: str, filter_on: bool) -> str:
+    """Filtre OFF : sortie brute telle quelle. Filtre ON (`review_queue.secret_filter_enabled`) :
+    MASQUÉE (secrets ; atomes suspects réduits à métadonnées + empreintes) avant toute écriture,
+    sans casser un JSON parseable."""
+    return _mask_json_safe(text) if filter_on else text
+
+
+def _safe_errors(errors: list[Any], filter_on: bool) -> list[Any]:
+    """Messages de diagnostic (reçu, journal) : filtre ON, tout message où le détecteur trouve un
+    secret est remplacé par « redacted » (sans empreinte)."""
+    if not filter_on:
+        return errors
+    out: list[Any] = []
+    for e in errors:
+        if isinstance(e, str) and secret_filter.detect(e):
+            out.append("redacted")  # sans empreinte : un hash d'un secret court se retrouve par énumération
+        else:
+            out.append(e)
+    return out
+
+
+def _mask_doc_free_text(doc: dict[str, Any]) -> None:
+    """Masque en place les textes libres du document (skips[].excerpt, audit_summary)."""
+    if isinstance(doc.get("audit_summary"), str):
+        doc["audit_summary"] = secret_filter.mask(doc["audit_summary"])
+    for conv in doc.get("conversations") or []:
+        for sk in (conv.get("skips") or []) if isinstance(conv, dict) else []:
+            if isinstance(sk, dict) and isinstance(sk.get("excerpt"), str):
+                sk["excerpt"] = secret_filter.mask(sk["excerpt"])
+
+
+_PASS1_RETENTION_SEC = 7 * 24 * 3600
+
+
+def _purge_pass1_copies(directory: str, *, now: float | None = None) -> int:
+    """Supprime les copies de passe 1 de plus de 7 jours, DANS ce dossier uniquement
+    (fichiers réguliers `*.json`, jamais de lien symbolique ni de sous-dossier)."""
+    cutoff = (now if now is not None else time.time()) - _PASS1_RETENTION_SEC
+    removed = 0
+    try:
+        for name in os.listdir(directory):
+            path = os.path.join(directory, name)
+            if (name.endswith(".json") and os.path.isfile(path) and not os.path.islink(path)
+                    and os.path.getmtime(path) < cutoff):
+                os.unlink(path)
+                removed += 1
+    except OSError as e:
+        _log("cortex.two_pass_p1_purge_failed", error=raison(e))
+    return removed
+
+
+def _archive_pass1(slot_key: str, stdout1: str) -> str | None:
+    """Copie MASQUÉE (JSON préservé) de la sortie de la passe 1 dans le runtime dir : fichier
+    0600, dossier 0700, purge des copies > 7 jours à chaque run. Best-effort."""
+    try:
+        runtime_dir = os.environ.get("ARAC_BRAIN_RUNTIME_DIR", sg.DEFAULT_RUNTIME_DIR)
+        d = os.path.join(runtime_dir, "cortex-pass1")
+        os.makedirs(d, mode=0o700, exist_ok=True)
+        _purge_pass1_copies(d)
+        path = os.path.join(d, re.sub(r"[^A-Za-z0-9._-]+", "_", slot_key) + ".json")
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(_mask_json_safe(stdout1))
+        os.chmod(path, 0o600)
+        return path
+    except Exception as e:  # noqa: BLE001 — archive best-effort
+        _log("cortex.two_pass_p1_archive_failed", error=raison(e))
+        return None
+
+
+async def _two_pass_second_pass(
+    *, guard, built: dict[str, Any], slot_key: str, model: str, stdout1: str,
+    est1: int, dur1: float, t0: float, deadline: float | None = None,
+) -> tuple[str, dict[str, Any]]:
+    """Passe 2 + REPLI. Retourne (stdout à valider/disposer, trace). Jamais d'exception
+    métier : tout échec de la passe 2 -> stdout de la passe 1 + `two_pass_fallback`."""
+    trace: dict[str, Any] = {"two_pass": True, "est_tokens_p1": est1,
+                             "duration_sec_p1": round(dur1, 1), "fallback": False}
+    # Passe 1 d'abord VALIDÉE (extract + validate_document) : sinon AUCUNE passe 2 ; la sortie
+    # suit alors EXACTEMENT le chemin flag 0 d'une sortie invalide (ContractError ->
+    # quarantined, éligible à la bisection anti-poison) dans le code appelant.
+    try:
+        contract.validate_document(
+            contract.extract_json_object(stdout1), expected_run_ref=slot_key,
+            presented=built["presented"])
+    except Exception:  # noqa: BLE001 — le caller rejoue la même validation et classe l'erreur
+        trace["pass1_invalid"] = True
+        _log("cortex.two_pass_pass1_invalid", slot_key=slot_key)
+        return stdout1, trace
+    p1_path = _archive_pass1(slot_key, stdout1)
+    if p1_path:
+        trace["pass1_archive"] = p1_path
+
+    def _fallback(reason: str) -> tuple[str, dict[str, Any]]:
+        trace.update({"fallback": True, "two_pass_fallback": reason})
+        _log("cortex.two_pass_fallback", slot_key=slot_key, reason=reason)
+        return stdout1, trace
+
+    remaining = _two_pass_time_budget(guard) - (time.monotonic() - t0)
+    if deadline is not None:
+        # Échéance ABSOLUE du run (préparation + P1 + archive déjà écoulées, marge de disposition réservée).
+        remaining = min(remaining, deadline - time.monotonic())
+    if remaining < _TWO_PASS_P2_MIN_REMAINING_SEC:
+        return _fallback(f"time_remaining_{int(remaining)}s")
+    system2 = CORTEX_PASS2_SYSTEM_PROMPT.format(
+        run_ref=slot_key, valid_scopes=_VALID_SCOPES_BLOCK)
+    prompt2 = CORTEX_PASS2_USER_TEMPLATE.format(
+        known_atoms_block=built["known_atoms_block"],
+        conversations_block=built["conversations_block"],
+        candidate_document=stdout1)
+    est2 = count_tokens(system2) + count_tokens(prompt2)
+    trace["est_tokens_p2"] = est2
+    gate2 = guard.before_spawn(est2, est_items=0)
+    if not gate2.allowed:
+        return _fallback(f"guard:{gate2.code}")
+    # items=0 : les conversations ne sont comptées qu'UNE fois par run (passe 1).
+    guard.record_spawn(tokens=est2, duration_sec=0, items=0)
+    _log("cortex.spawning_pass2", est_tokens=est2, remaining_sec=int(remaining))
+    try:
+        res2 = await run_claude_subprocess(
+            prompt2, timeout_sec=int(min(guard.config.per_spawn_timeout_sec, remaining)),
+            model=model, no_tools=True, system_prompt=system2)
+    except Exception as e:  # noqa: BLE001 — le repli prime sur tout échec de passe 2
+        return _fallback(f"p2_crash:{type(e).__name__}")
+    trace["duration_sec_p2"] = round(float(res2.get("duration_ms") or 0) / 1000.0, 1)
+    out2 = res2.get("stdout") or ""
+    doc2_ok = False
+    if res2.get("ok") and res2.get("exit_code") == 0:
+        try:
+            doc2 = contract.extract_json_object(out2)
+            contract.validate_document(
+                doc2, expected_run_ref=slot_key, presented=built["presented"])
+            doc2_ok = True
+        except Exception:  # noqa: BLE001 — JSON/contrat invalide -> repli
+            doc2_ok = False
+    cls2 = guard.classify_output(stdout=res2.get("stdout"), stderr=res2.get("stderr"),
+                                 exit_code=res2.get("exit_code", -1),
+                                 stdout_is_contract=doc2_ok)
+    if doc2_ok and not cls2.get("stop"):
+        return out2, trace
+    if cls2.get("quota_hit"):
+        guard.record_quota_hit("two_pass_p2")
+    if cls2.get("stop"):
+        reason = f"p2_{cls2.get('kind')}"
+    elif not res2.get("ok"):
+        reason = f"p2_exit_{res2.get('exit_code')}"
+    else:
+        reason = "p2_invalid_contract"
+    return _fallback(reason)
+
+
+# ---------------------------------------------------------------------------
+# Backoff PERSISTANT par signature de pack après échec de spawn P1.
+# Un timeout / spawn KO laisse les curseurs intacts : sans mémoire, le même pack serait repayé à
+# chaque tick jusqu'aux plafonds du jour, puis le lendemain. Compteur durable dans un fichier
+# runtime (aucune migration) : {signature: {count, last_ts}} ; backoff exponentiel entre deux essais,
+# PARKING du pack après N échecs (TTL), jamais de perte de données (curseurs intouchés) et jamais
+# de conversations déclarées fautives : un pack bloqué est RÉDUIT (moitié) pour que le reste avance.
+# ---------------------------------------------------------------------------
+_P1_PARK_AFTER_DEFAULT = 3
+_P1_BACKOFF_BASE_SEC_DEFAULT = 1800
+_P1_BACKOFF_CAP_SEC = 6 * 3600
+_P1_PARK_TTL_SEC_DEFAULT = 24 * 3600
+# Quarantaine de CONTRAT d'un pack d'UNE conversation (le spawn a abouti mais la sortie est invalide) :
+# la bisection ne peut pas descendre plus bas, donc même backoff/parking que l'échec de spawn, mais
+# parking dès la 2e quarantaine (chaque run coûte ~24 k tokens).
+_P1_QUARANTINE_PARK_AFTER_DEFAULT = 2
+_P1_STATE_RETENTION_SEC = 7 * 24 * 3600
+
+
+def _p1_state_path() -> str:
+    runtime_dir = os.environ.get("ARAC_BRAIN_RUNTIME_DIR", sg.DEFAULT_RUNTIME_DIR)
+    return os.path.join(runtime_dir, "cortex-p1-failures.json")
+
+
+def _p1_load(now: float) -> dict[str, dict[str, float]]:
+    """État durable (best-effort : illisible/absent = vide). Entrées périmées purgées."""
+    try:
+        with open(_p1_state_path(), encoding="utf-8") as fh:
+            raw = json.load(fh)
+    except (OSError, ValueError):
+        return {}
+    if not isinstance(raw, dict):
+        return {}
+    out: dict[str, dict[str, float]] = {}
+    for sig, e in raw.items():
+        try:
+            count, last = int(e["count"]), float(e["last_ts"])
+        except (KeyError, TypeError, ValueError):
+            continue
+        if now - last <= _P1_STATE_RETENTION_SEC:
+            out[str(sig)] = {"count": count, "last_ts": last}
+            if e.get("contract") is True:
+                out[str(sig)]["contract"] = True  # échec = quarantaine de contrat (seuil de parking propre)
+            uids = e.get("uids")
+            if isinstance(uids, list) and len(uids) == 1 and isinstance(uids[0], str):
+                out[str(sig)]["uids"] = [uids[0]]  # tranche d'UNE conversation : exclusion d'emblée
+    return out
+
+
+def _p1_save(state: dict[str, dict[str, float]]) -> None:
+    try:
+        path = _p1_state_path()
+        os.makedirs(os.path.dirname(path), mode=0o700, exist_ok=True)
+        tmp = path + ".tmp"
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | getattr(os, "O_NOFOLLOW", 0), 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            json.dump(state, fh)
+        os.replace(tmp, path)
+    except Exception as e:  # noqa: BLE001 — best-effort : ne casse jamais le cycle
+        _log("cortex.p1_state_save_failed", error=type(e).__name__)
+
+
+def _p1_block_reason(state: dict[str, dict[str, float]], sig: str, now: float) -> str | None:
+    """`parked` / `backoff` si ce pack ne doit PAS être re-spawné maintenant, sinon None."""
+    e = state.get(sig)
+    if not e:
+        return None
+    n, since = int(e["count"]), now - float(e["last_ts"])
+    park_after = (_int_env("ARAC_CORTEX_P1_QUARANTINE_PARK_AFTER", _P1_QUARANTINE_PARK_AFTER_DEFAULT)
+                  if e.get("contract") else _int_env("ARAC_CORTEX_P1_FAIL_PARK_AFTER", _P1_PARK_AFTER_DEFAULT))
+    if n >= park_after:
+        return "parked" if since < _int_env("ARAC_CORTEX_P1_PARK_TTL_SEC", _P1_PARK_TTL_SEC_DEFAULT) else None
+    base = _int_env("ARAC_CORTEX_P1_BACKOFF_BASE_SEC", _P1_BACKOFF_BASE_SEC_DEFAULT)
+    return "backoff" if since < min(base * 2 ** max(0, n - 1), _P1_BACKOFF_CAP_SEC) else None
+
+
+def _p1_record_failure(sig: str, now: float, uids: list[str] | None = None, *, contract: bool = False) -> int:
+    state = _p1_load(now)
+    n = int(state.get(sig, {}).get("count", 0)) + 1
+    state[sig] = {"count": n, "last_ts": now}
+    if contract:
+        state[sig]["contract"] = True
+    if uids is not None and len(uids) == 1:
+        state[sig]["uids"] = [str(uids[0])]
+    _p1_save(state)
+    return n
+
+
+def _p1_parked_single_uids(state: dict[str, dict[str, Any]], now: float) -> set[str]:
+    """UID des tranches d'UNE conversation actuellement bloquées (backoff/parking) : exclues d'emblée de
+    la sélection, pour que la progression vers les saines ne dépende pas de la borne de reconstruction.
+    Borné dans le temps par le backoff (6 h max) / le TTL de parking (24 h) de l'entrée."""
+    return {e["uids"][0] for sig, e in state.items()
+            if e.get("uids") and _p1_block_reason(state, sig, now) is not None}
+
+
+def _p1_clear(sig: str, now: float) -> None:
+    state = _p1_load(now)
+    if state.pop(sig, None) is not None:
+        _p1_save(state)
 
 
 def _alert(text: str) -> None:
@@ -713,6 +1112,7 @@ async def _record_oversized_messages(
 
 
 async def run_cycle() -> int:
+    t_run0 = time.monotonic()  # début du run : la préparation avant P1 consomme déjà TimeoutStartSec
     # Moindre privilège : le cortex EST l'agent (receipts RW, curseur UPDATE,
     # brut SELECT) — jamais le rôle app (qui, lui, a INSERT sur le brut).
     dsn = os.environ.get("DATABASE_URL_AGENT") or os.environ.get("DATABASE_URL_APP")
@@ -796,6 +1196,7 @@ async def run_cycle() -> int:
                                   skip_reason="curation_binaire_absent")
             return 0
 
+        t_open = time.monotonic()  # ouverture du run côté guard (départ de `max_runtime_sec`)
         rid = ledger.create_receipt(slot_key=slot_key, trigger=trigger, model=model)
         if rid is None:
             _dire_le_creneau_deja_pris(slot_key)
@@ -813,7 +1214,63 @@ async def run_cycle() -> int:
             conn, default=pack_mod.DEFAULT_MAX_CONVERSATIONS, rid=rid)
         if max_conversations != pack_mod.DEFAULT_MAX_CONVERSATIONS:
             _log("cortex.pack_bisected", max_conversations=max_conversations)
-        built = await pack_mod.build_pack(conn, max_conversations=max_conversations)
+        two_pass = _env_truthy("ARAC_CORTEX_TWO_PASS")
+        # Filtre de secrets : découplé du mode deux passes (ARAC_CORTEX_SECRET_FILTER ; le mode deux
+        # passes l'implique encore) — le retour arrière vers une passe garde la protection.
+        sf_on = review_queue.secret_filter_enabled()
+
+        p1_state = _p1_load(time.time())
+        parked_uids: set[str] = _p1_parked_single_uids(p1_state, time.time())
+
+        async def _build(max_conv: int) -> dict[str, Any]:
+            kw: dict[str, Any] = {"max_conversations": max_conv}
+            if two_pass:
+                kw["budget_tokens"] = _two_pass_pack_budget()
+            if parked_uids:
+                kw["exclude_uids"] = frozenset(parked_uids)
+            return await pack_mod.build_pack(conn, **kw)
+
+        built = await _build(max_conversations)
+
+        # Backoff persistant par signature de pack (échecs de spawn P1 passés). Un pack bloqué est
+        # RÉDUIT de moitié (son PRÉFIXE : cela isole la tranche fautive, cela ne sélectionne pas les
+        # suivantes). Une conversation ISOLÉE dont la signature est parquée est alors ÉCARTÉE de la
+        # sélection de ce cycle (`exclude_uids`) et le pack est reconstruit à pleine taille : les
+        # conversations saines suivantes sont traitées. Les curseurs de la tranche parquée ne bougent
+        # pas (elle redevient éligible à la fin du backoff/parking) et aucune conversation n'est
+        # déclarée fautive. Bornes : _P1_MAX_SELECTION_ROUNDS reconstructions.
+        p1_blocked: str | None = None
+        for _round in range(_P1_MAX_SELECTION_ROUNDS):
+            if not built["pack_meta"]:
+                break
+            p1_sig = _pack_signature(built["pack_meta"])
+            p1_blocked = _p1_block_reason(p1_state, p1_sig, time.time())
+            if p1_blocked is None:
+                break
+            n_pack = len(built["pack_meta"])
+            _log("cortex.p1_pack_blocked", reason=p1_blocked, sig8=p1_sig[:8], n_conversations=n_pack)
+            if n_pack <= 1:
+                uid1 = str(built["pack_meta"][0]["uid"])
+                parked_uids.add(uid1)
+                if "uids" not in p1_state.get(p1_sig, {}):
+                    # mémorise la conversation isolée : les cycles suivants l'excluent d'emblée
+                    p1_state[p1_sig]["uids"] = [uid1]
+                    _p1_save(p1_state)
+                built = await _build(max_conversations)
+                continue
+            smaller = await _build(max(1, n_pack // 2))
+            if len(smaller["pack_meta"]) >= n_pack:
+                break  # la reconstruction n'a pas réduit le pack (garde anti-boucle) : on saute
+            built = smaller
+        else:
+            # Borne de reconstruction atteinte : on ÉVALUE le DERNIER pack construit (et non le dernier
+            # verdict, périmé) — un pack sain n'est jamais déclaré parqué ; sinon saut, et les tranches
+            # isolées découvertes sont déjà mémorisées (exclusion d'emblée au cycle suivant).
+            if built["pack_meta"]:
+                p1_sig = _pack_signature(built["pack_meta"])
+                p1_blocked = _p1_block_reason(p1_state, p1_sig, time.time())
+        if parked_uids and not built["pack_meta"]:
+            p1_blocked = p1_blocked or "parked"  # tout ce qui reste éligible est parqué
 
         # Conservation-audit : ce que la construction du pack a
         # VU se remonte au reçu quelle que soit l'issue du cycle en aval
@@ -835,23 +1292,39 @@ async def run_cycle() -> int:
                if oversized else {}),
         )
 
-        if not built["pack_meta"]:
+        if not built["pack_meta"] and not parked_uids:
             ledger.mark(status="empty", ended=True, outcome="empty")
             _log("cortex.empty")
             return 0
+        if p1_blocked is not None:
+            ledger.mark(status="skipped", ended=True, skip_reason=f"p1_pack_{p1_blocked}",
+                        outcome=f"p1_pack_{p1_blocked}")
+            _log("cortex.spawn_skipped_p1_failures", reason=p1_blocked)
+            return 0
 
-        system_prompt = CORTEX_SYSTEM_PROMPT.format(
+        system_prompt = (CORTEX_PASS1_SYSTEM_PROMPT if two_pass else CORTEX_SYSTEM_PROMPT).format(
             run_ref=slot_key, valid_scopes=_VALID_SCOPES_BLOCK)
-        prompt = CORTEX_USER_TEMPLATE.format(
+        prompt = (CORTEX_PASS1_USER_TEMPLATE if two_pass else CORTEX_USER_TEMPLATE).format(
             known_atoms_block=built["known_atoms_block"],
             conversations_block=built["conversations_block"],
         )
         est = count_tokens(system_prompt) + count_tokens(prompt)
 
-        gate = guard.before_spawn(est)
+        if two_pass:
+            gate = _two_pass_gate(guard, est, len(built["pack_meta"]))
+        else:
+            gate = guard.before_spawn(est)
         if not gate.allowed:
             ledger.mark(status="skipped", ended=True, skip_reason=gate.code)
             _log("cortex.spawn_refused", code=gate.code, est=est)
+            return 0
+
+        # Échéance ABSOLUE : le temps déjà consommé (préparation, pack) est retranché AVANT tout spawn.
+        deadline = _run_deadline(t_run0, t_open, guard)
+        remaining0 = deadline - time.monotonic()
+        if remaining0 < _P1_MIN_REMAINING_SEC:
+            ledger.mark(status="skipped", ended=True, skip_reason="run_timeout")
+            _log("cortex.spawn_refused", code="run_timeout", remaining_sec=int(remaining0))
             return 0
 
         # WRITE-AHEAD de la dépense : committé AVANT l'exec. Les tokens sont
@@ -867,9 +1340,15 @@ async def run_cycle() -> int:
         guard.record_spawn(tokens=est, duration_sec=0, items=len(built["pack_meta"]))
         _log("cortex.spawning", est_tokens=est, n_conversations=len(built["pack_meta"]))
 
+        t0 = time.monotonic()
+        p1_timeout = guard.config.per_spawn_timeout_sec
+        if two_pass:
+            p1_timeout = int(min(p1_timeout, _two_pass_time_budget(guard)))
+        p1_timeout = int(min(p1_timeout, deadline - time.monotonic()))
         res = await run_claude_subprocess(
-            prompt, timeout_sec=guard.config.per_spawn_timeout_sec,
+            prompt, timeout_sec=p1_timeout,
             model=model, no_tools=True, system_prompt=system_prompt)
+        dur1 = time.monotonic() - t0
 
         cls = guard.classify_output(stdout=res.get("stdout"), stderr=res.get("stderr"),
                                     exit_code=res.get("exit_code", -1))
@@ -888,15 +1367,30 @@ async def run_cycle() -> int:
             else:
                 _alert(f"🧠💥 ARAC cortex : spawn KO ({slot_key}) — {reason} — "
                        f"curseurs intouchés, le prochain cycle re-tente")
+            if not cls.get("auth_failed") and not cls.get("quota_hit"):
+                # Échec imputable au pack (timeout / sortie KO), ni quota ni auth : compteur durable.
+                n_fail = _p1_record_failure(
+                    p1_sig, time.time(), [str(m["uid"]) for m in built["pack_meta"]])
+                _log("cortex.p1_failure_recorded", sig8=p1_sig[:8], count=n_fail)
             _log("cortex.spawn_failed", reason=reason,
                  duration_ms=res.get("duration_ms"), quota_hit=cls.get("quota_hit", False))
             return 0  # curseurs INTOUCHÉS — le prochain cycle re-tente
 
+        if len(built["pack_meta"]) != 1:
+            _p1_clear(p1_sig, time.time())  # P1 aboutie : ce pack n'est plus en échec
+        # Pack d'UNE conversation : le compteur n'est remis à zéro qu'APRÈS validation du contrat
+        # (cf plus bas) — sinon une quarantaine de contrat répétée ne serait jamais comptée.
+
         stdout = res.get("stdout") or ""
+        two_pass_trace: dict[str, Any] | None = None
+        if two_pass:
+            stdout, two_pass_trace = await _two_pass_second_pass(
+                guard=guard, built=built, slot_key=slot_key, model=model,
+                stdout1=stdout, est1=est, dur1=dur1, t0=t0, deadline=deadline)
         # Archive du stdout BRUT dans le reçu AVANT tout parsing : un crash du
         # disposant ne perd plus jamais la sortie payée (leçon receipt #5 —
         # reprise/diagnostic sans re-spawn).
-        raw = stdout.encode("utf-8")[:1_048_576]
+        raw = _archive_text(stdout, sf_on).encode("utf-8")[:1_048_576]
         ledger.mark(quarantine_output=raw,
                     quarantine_sha256=hashlib.sha256(raw).hexdigest())
         try:
@@ -904,7 +1398,8 @@ async def run_cycle() -> int:
             doc = contract.validate_document(
                 doc, expected_run_ref=slot_key, presented=built["presented"])
         except contract.ContractError as e:
-            raw = stdout.encode("utf-8")[:1_048_576]
+            raw = _archive_text(stdout, sf_on).encode("utf-8")[:1_048_576]
+            safe_errors = _safe_errors(getattr(e, "errors", [str(e)]), sf_on)
             attributed = sorted(getattr(e, "attributed_uids", None) or ())
             # Attribution du poison : punition CIBLÉE si
             # attribuable (les saines gardent retry_count intact -> restent
@@ -915,11 +1410,22 @@ async def run_cycle() -> int:
             punished = await _punish_quarantine(
                 conn, attributed, built["pack_meta"], slot_key=slot_key)
             await conn.commit()
+            if len(built["pack_meta"]) == 1:
+                # Pack d'UNE conversation quarantiné : backoff puis parking (curseur intouché), comme
+                # une tranche isolée en échec de spawn ; les autres conversations continuent.
+                uid1 = str(built["pack_meta"][0]["uid"])
+                n_q = _p1_record_failure(p1_sig, time.time(), [uid1], contract=True)
+                _log("cortex.p1_quarantine_recorded", sig8=p1_sig[:8], count=n_q)
+                if n_q == _int_env("ARAC_CORTEX_P1_QUARANTINE_PARK_AFTER",
+                                   _P1_QUARANTINE_PARK_AFTER_DEFAULT):
+                    _alert(f"🧠🅿️ ARAC cortex : conversation {uid1} PARQUÉE 24 h après {n_q} "
+                           f"quarantaines de contrat consécutives ({slot_key}) — curseur intouché, "
+                           f"les autres conversations continuent — voir run_receipts id={rid}")
             ledger.mark(
                 status="quarantined", ended=True,
                 quarantine_output=raw,
                 quarantine_sha256=hashlib.sha256(raw).hexdigest(),
-                quarantine_errors=json.dumps(getattr(e, "errors", [str(e)])),
+                quarantine_errors=json.dumps(safe_errors),
                 outcome="quarantined",
                 **({"quarantine_attributed_uids": json.dumps(punished)} if punished else {}),
             )
@@ -933,7 +1439,7 @@ async def run_cycle() -> int:
                        f"({slot_key}) — curseurs INTOUCHÉS, aucune punition — "
                        f"voir run_receipts id={rid}")
             _log("cortex.quarantined", receipt_id=rid,
-                 errors=_errors_pour_journal(getattr(e, "errors", [str(e)])[:5]),
+                 errors=_errors_pour_journal(safe_errors[:5]),
                  attributed_uids=attributed, punished=punished)
             return 0
         except Exception as e:  # noqa: BLE001 — JAMAIS un reçu ouvert orphelin
@@ -954,12 +1460,24 @@ async def run_cycle() -> int:
             # INTOUCHÉS. Le stdout brut est déjà archivé (mark ci-dessus).
             # On RE-LÈVE : le crash reste visible (unité systemd en échec),
             # seul le reçu orphelin disparaît.
+            crash_errors = _safe_errors(
+                [f"contract_crashed:{type(e).__name__}:{e}"[:2000]], sf_on)
             ledger.mark(
                 status="quarantined", ended=True,
-                quarantine_errors=json.dumps(
-                    [f"contract_crashed:{type(e).__name__}:{e}"[:2000]]),
+                quarantine_errors=json.dumps(crash_errors),
                 outcome=f"contract_crashed:{type(e).__name__}",
             )
+            if len(built["pack_meta"]) == 1:
+                # Crash du validateur sur une tranche d'UNE conversation : même compteur durable
+                # (backoff puis parking, alerte unique) que les quarantaines de contrat ordinaires.
+                uid1 = str(built["pack_meta"][0]["uid"])
+                n_c = _p1_record_failure(p1_sig, time.time(), [uid1], contract=True)
+                _log("cortex.p1_quarantine_recorded", sig8=p1_sig[:8], count=n_c, crashed=True)
+                if n_c == _int_env("ARAC_CORTEX_P1_QUARANTINE_PARK_AFTER",
+                                   _P1_QUARANTINE_PARK_AFTER_DEFAULT):
+                    _alert(f"🧠🅿️ ARAC cortex : conversation {uid1} PARQUÉE 24 h après {n_c} "
+                           f"crashs de contrat consécutifs ({slot_key}) — curseur intouché, "
+                           f"les autres conversations continuent — voir run_receipts id={rid}")
             _alert(f"🧠🛑 ARAC cortex : CRASH du contrat ({slot_key}) — "
                    f"{type(e).__name__} — sortie archivée, aucune punition, "
                    f"curseurs intouchés — voir run_receipts id={rid}")
@@ -970,15 +1488,25 @@ async def run_cycle() -> int:
             # la désinstallation ne sait pas purger. Le message complet reste
             # dans `run_receipts.quarantine_errors` (marqué juste au-dessus),
             # en base, avec le cerveau, et il part avec lui.
-            _log("cortex.contract_crashed", receipt_id=rid,
-                 error=type(e).__name__)
-            raise
+            # Filtre ON : diagnostic passé par `_safe_errors` (un secret devient « redacted ») ;
+            # filtre OFF : le type seul, comme avant.
+            crash_diag = (_safe_errors([f"{type(e).__name__}: {e}"], sf_on)[0]
+                          if sf_on else type(e).__name__)
+            _log("cortex.contract_crashed", receipt_id=rid, error=crash_diag)
+            # L'exception d'origine (texte + chaîne) irait en traceback vers journald : on lève une
+            # exception neutre au diagnostic assaini, `from None` (échec toujours visible, code non nul).
+            raise RuntimeError(
+                crash_errors[0] if sf_on else f"contract_crashed:{type(e).__name__}") from None
 
+        _p1_clear(p1_sig, time.time())  # contrat valide : compteur (échec spawn/quarantaine) remis à zéro
         ledger.mark(status="disposing")
+        if sf_on:
+            _mask_doc_free_text(doc)
         try:
             totals, progress = await dispose.dispose_document(
                 conn, doc, built["presented"],
-                run_ref=slot_key, node_id=_NODE_ID, valid_scopes=_VALID_SCOPES)
+                run_ref=slot_key, node_id=_NODE_ID, valid_scopes=_VALID_SCOPES,
+                **({"secret_filter_enabled": True} if sf_on else {}))
         except dispose.default_api.AtomsApiDown as e:
             ledger.mark(status="dispose_interrupted", ended=True,
                         stop_reason=f"api_down:{e}", outcome="dispose_interrupted")
@@ -1052,12 +1580,19 @@ async def run_cycle() -> int:
         receipt_progress = dict(progress)
         if fidelity:
             receipt_progress["_fidelity"] = fidelity
+        blocked = sum(int(p.get("secrets_blocked", 0)) for p in progress.values()
+                      if isinstance(p, dict))
+        if two_pass_trace is not None:
+            receipt_progress["_two_pass"] = {**two_pass_trace, "secrets_blocked": blocked}
+        elif sf_on:
+            receipt_progress["_secret_filter"] = {"secrets_blocked": blocked}
         ledger.mark(status="done", ended=True, outcome="done",
                     progress=json.dumps(receipt_progress, ensure_ascii=False,
                                         default=str),
                     **{k: totals[k] for k in dispose.DisposeTotals.KEYS})
         _log("cortex.done", receipt_id=rid, **dict(totals),
-             **({"fidelity": fidelity} if fidelity else {}))
+             **({"fidelity": fidelity} if fidelity else {}),
+             **({"two_pass": two_pass_trace} if two_pass_trace is not None else {}))
         return 0
 
 

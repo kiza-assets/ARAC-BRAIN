@@ -71,7 +71,7 @@ async def _build(budget_tokens, **kw):
 
 
 def _prefix_len(msg_id, role="user"):
-    return len(f"[id={msg_id}] {role}: ")
+    return len(f"[id={msg_id}] {role} (date inconnue): ")
 
 
 def _header_len(uid, source_type="claude_code"):
@@ -146,17 +146,17 @@ async def test_flags_off_block_and_meta_bit_identical(curator_lib):
 
     expected_block = (
         "## conversation conv-1 (source=claude_code)\n"
-        "[id=1] user: alpha\n"
-        "[id=2] user: beta"
+        "[id=1] user (date inconnue): alpha\n"
+        "[id=2] user (date inconnue): beta"
         "\n\n"
         "## conversation conv-2 (source=claude_code)\n"
-        "[id=5] user: gamma"
+        "[id=5] user (date inconnue): gamma"
     )
     assert built["conversations_block"] == expected_block
     assert [p["uid"] for p in built["pack_meta"]] == ["conv-1", "conv-2"]
-    expected_est = (_header_len("conv-1") + len("[id=1] user: alpha")
-                    + len("[id=2] user: beta")
-                    + _header_len("conv-2") + len("[id=5] user: gamma"))
+    expected_est = (_header_len("conv-1") + len("[id=1] user (date inconnue): alpha")
+                    + len("[id=2] user (date inconnue): beta")
+                    + _header_len("conv-2") + len("[id=5] user (date inconnue): gamma"))
     assert built["est_tokens"] == expected_est
 
 

@@ -47,7 +47,7 @@ def _msg(msg_id: int, content: str, *, role: str = "user") -> dict:
 
 
 def _prefix_len(msg_id: int, role: str = "user") -> int:
-    return len(f"[id={msg_id}] {role}: ")
+    return len(f"[id={msg_id}] {role} (date inconnue): ")
 
 
 def _header_len(uid: str, source_type: str = "claude_code") -> int:
@@ -214,7 +214,7 @@ async def test_single_message_over_full_budget_is_oversized_no_advance(curator_l
     assert om["uid"] == uid
     assert om["message_id"] == 7
     assert om["chars"] == 500
-    assert om["est_tokens"] == len(f"[id=7] user: {content}")
+    assert om["est_tokens"] == len(f"[id=7] user (date inconnue): {content}")
     # Jamais de contenu tronqué/marqué nulle part.
     assert "conv-monster" not in built["conversations_block"]
     assert built["conversations_block"] == "(aucune)"
@@ -388,3 +388,38 @@ async def test_build_pack_explicit_budget_wins_over_env(curator_lib, monkeypatch
     built = await _build(10_000)
     assert [p["uid"] for p in built["pack_meta"]] == [uid]
     assert built["oversized_messages"] == []
+
+
+# --- date source du message dans le rendu (curateur : dater les faits par le message) ---
+
+def test_render_message_with_source_date():
+    import datetime as dt
+    from agents.cortex import pack
+    m = _msg(3, "bonjour")
+    m["msg_created_at"] = dt.datetime(2026, 10, 14, 9, 30, tzinfo=dt.timezone.utc)
+    assert pack._render_message(m) == "[id=3] user (2026-10-14): bonjour"
+
+
+def test_render_message_without_date_is_unknown_never_received_at():
+    from agents.cortex import pack
+    m = _msg(4, "salut")
+    m["received_at"] = "2026-11-11"
+    assert pack._render_message(m) == "[id=4] user (date inconnue): salut"
+
+
+def test_delta_tokens_counts_dated_render():
+    import datetime as dt
+    from agents.cortex import pack
+    m = _msg(5, "abc")
+    m["msg_created_at"] = dt.datetime(2026, 10, 14)
+    total = pack._delta_tokens([m], count_fn=len, drop_empty=True)
+    assert total == len("[id=5] user (2026-10-14): abc")
+
+
+def test_prompts_contain_dated_rule():
+    from agents.cortex import prompt
+    rule = "date les faits avec la date du message qui les porte"
+    assert rule in prompt.CORTEX_PASS1_SYSTEM_PROMPT
+    assert rule in prompt.CORTEX_PASS2_SYSTEM_PROMPT
+    assert "la date de run_ref n'est jamais la date d'un fait" in prompt.CORTEX_PASS1_SYSTEM_PROMPT
+    assert "Sans date source, utilise au besoin" not in prompt.CORTEX_PASS1_SYSTEM_PROMPT

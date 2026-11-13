@@ -89,10 +89,12 @@ def get_by_key(scope: str, key: str) -> dict[str, Any] | None:
 
 def supersede(incumbent_id: str, *, new_value: str, new_rationale: str | None,
               new_confidence_score: int, new_node_id: str,
-              new_source_ref: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+              new_source_ref: dict[str, Any],
+              new_tags: list[str] | None = None) -> tuple[int, dict[str, Any] | None]:
     """POST /v1/atoms/{id}/supersede — nouvelle version active, l'ancienne
-    pointe superseded_by. `new_tags` ABSENT = héritage (préserve
-    pierre-angulaire, cf design §4). 409 possible sur course (re-fetch)."""
+    pointe superseded_by. `new_tags` ABSENT/None = héritage (préserve
+    pierre-angulaire, cf design §4) ; fourni = REMPLACEMENT par cette liste (l'appelant passe une
+    union maîtrisée : `policy.merge_tags`). 409 possible sur course (re-fetch)."""
     payload: dict[str, Any] = {
         "new_value": new_value,
         "new_confidence_score": new_confidence_score,
@@ -101,6 +103,8 @@ def supersede(incumbent_id: str, *, new_value: str, new_rationale: str | None,
     }
     if new_rationale:
         payload["new_rationale"] = new_rationale
+    if new_tags is not None:
+        payload["new_tags"] = list(new_tags)
     try:
         with _client() as c:
             r = c.post(f"/v1/atoms/{incumbent_id}/supersede", json=payload)
@@ -114,7 +118,8 @@ def supersede(incumbent_id: str, *, new_value: str, new_rationale: str | None,
     return r.status_code, body
 
 
-def confirm_unchanged(incumbent: dict[str, Any]) -> tuple[int, dict[str, Any] | None]:
+def confirm_unchanged(incumbent: dict[str, Any], *,
+                      tags: list[str] | None = None) -> tuple[int, dict[str, Any] | None]:
     """PATCH /v1/atoms/{id} — « confirmed-unchanged » (design §4.3) :
     `source_ref.curator_confirmations += 1` + `last_confirmed_at` -> bump
     `updated_at` : l'atome reste FRAIS sans nouvelle version (anti-
@@ -124,7 +129,10 @@ def confirm_unchanged(incumbent: dict[str, Any]) -> tuple[int, dict[str, Any] | 
     src["last_confirmed_at"] = datetime.now(timezone.utc).isoformat()
     try:
         with _client() as c:
-            r = c.patch(f"/v1/atoms/{incumbent['id']}", json={"source_ref": src})
+            body_in: dict[str, Any] = {"source_ref": src}
+            if tags is not None:
+                body_in["tags"] = list(tags)
+            r = c.patch(f"/v1/atoms/{incumbent['id']}", json=body_in)
     except httpx.HTTPError as e:
         raise AtomsApiDown(f"{type(e).__name__}: {e}") from e
     _raise_if_down(r)

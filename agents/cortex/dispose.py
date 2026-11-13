@@ -46,14 +46,17 @@ from __future__ import annotations
 
 import logging
 import os
+from datetime import datetime, timezone
 from typing import Any
 
 from agents.cortex import atoms_client as default_api
 from agents.cortex import policy
-from agents.cortex import review_queue
+from agents.cortex.contract import ALLOWED_KINDS
+from agents.cortex import review_queue, secret_filter
 # Importé par valeur, PAS via `review_queue.…` : les tests remplacent le
 # module par un double, et le placeholder doit rester le vrai.
 from agents.cortex.review_queue import PLACEHOLDER_SCOPE
+from app.journal import sha8
 from agents.cortex.dedup_thresholds import get_threshold, is_ceremony_key, key_sha8
 from app.journal import sha8
 from agents.lib import curator_lib_v2
@@ -176,6 +179,59 @@ class DisposeTotals(dict):
         self[key] += n
 
 
+# Garde « supersede périmé » (correctifs de revue adversariale) : un remplacement à valeur DIFFÉRENTE n'est permis que si la
+# PREUVE de l'atome (max des msg_created_at des message_ids qu'il CITE, pas la date de la tranche) est au moins aussi
+# récente que l'incumbent — y compris pour un incumbent de la même conversation (rejeu d'une ancienne tranche).
+# Sentinelle : garde inactive (appelants hors pack).
+_NO_GUARD: Any = object()
+
+
+def _as_utc(value: Any) -> datetime | None:
+    """datetime/ISO -> datetime aware UTC ; None si absent ou illisible (=> comportement prudent)."""
+    if isinstance(value, str):
+        try:
+            value = datetime.fromisoformat(value.replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    if not isinstance(value, datetime):
+        return None
+    return value.replace(tzinfo=timezone.utc) if value.tzinfo is None else value.astimezone(timezone.utc)
+
+
+def _proof_at(meta: dict[str, Any], atom: dict[str, Any]) -> Any:
+    """Date de preuve d'un atome = max(msg_created_at) des message_ids CITÉS (table `msg_dates` du pack).
+    `_NO_GUARD` si l'appelant n'a pas fourni la table ; None si la date d'AU MOINS UN message cité est inconnue."""
+    if "msg_dates" not in meta:
+        return _NO_GUARD
+    dates = meta["msg_dates"] or {}
+    cited = atom.get("message_ids")
+    if not isinstance(cited, list):
+        return None
+    parsed = [_as_utc(dates.get(m)) for m in cited]
+    # UN seul message cité sans date => date de preuve inconnue (quarantaine), jamais le max des autres.
+    if not parsed or any(d is None for d in parsed):
+        return None
+    return max(parsed)
+
+
+def _supersede_review_enabled() -> bool:
+    """ARAC_CORTEX_SUPERSEDE_REVIEW (défaut 0) : à 1, tout remplacement à valeur différente part en revue."""
+    return os.environ.get("ARAC_CORTEX_SUPERSEDE_REVIEW", "").strip().lower() in ("1", "true", "yes", "on")
+
+
+def _is_stale_supersede(incumbent: dict[str, Any], proof_at: Any) -> bool:
+    """True si le supersede doit être BLOQUÉ (-> quarantaine `stale_supersede`) : date de l'incumbent
+    (observed_at, sinon created_at) inconnue, date de preuve inconnue, ou incumbent plus récent que la preuve.
+    Aucune exemption pour la même conversation."""
+    if proof_at is _NO_GUARD:
+        return False
+    inc_dt = _as_utc(incumbent.get("observed_at")) or _as_utc(incumbent.get("created_at"))
+    cur_dt = _as_utc(proof_at)
+    if inc_dt is None or cur_dt is None:
+        return True
+    return inc_dt > cur_dt
+
+
 def _incumbent_id(incumbent: dict[str, Any] | None) -> str | None:
     """Stringifie `incumbent["id"]` (uuid côté API) pour la review-queue,
     ou `None` si pas d'incumbent — jamais de KeyError sur un dict partiel."""
@@ -185,9 +241,60 @@ def _incumbent_id(incumbent: dict[str, Any] | None) -> str | None:
     return str(val) if val is not None else None
 
 
+def _tags_kwargs(incumbent: dict[str, Any], payload: dict[str, Any], name: str) -> dict[str, Any]:
+    """`{name: union maîtrisée}` UNIQUEMENT si l'union diffère des tags de l'incumbent (sinon `{}` :
+    héritage côté API pour un supersede, aucun tag envoyé pour une confirmation). Préserve
+    `sensible`/`pierre-angulaire` et la limite de tags (cf `policy.merge_tags`)."""
+    if incumbent.get("tags") is None:
+        return {}  # tags de l'incumbent inconnus (dict partiel) : on n'écrase rien
+    current = list(incumbent["tags"])
+    merged = policy.merge_tags(current, payload.get("tags"))
+    return {} if merged == current else {name: merged}
+
+
+def _confirm(api, incumbent: dict[str, Any], payload: dict[str, Any]) -> int:
+    """Confirmation à valeur inchangée ; si le candidat apporte un tag (ex. `sensible`), il est
+    AJOUTÉ par le même PATCH (l'API ne change pas la valeur, `tags` y est remplaçable).
+    Retourne le STATUT HTTP du PATCH (un client qui ne rend pas de statut = succès historique)."""
+    kw = _tags_kwargs(incumbent, payload, "tags")
+    res = api.confirm_unchanged(incumbent, **kw)
+    return int(res[0]) if isinstance(res, tuple) and res else 200
+
+
+async def _confirm_or_quarantine(db, incumbent: dict[str, Any], payload: dict[str, Any],
+                                 totals: "DisposeTotals", api, *, run_ref: str,
+                                 conversation_uid: str) -> str:
+    """Confirme l'incumbent et NE COMPTE `confirmed` qu'après un PATCH réussi (2xx).
+    - 409 (course) : re-fetch ; si la valeur est toujours identique, nouvelle tentative (bornée) ;
+    - 404 / 422 / autre 4xx / valeur devenue différente : refus EXPLICITE -> quarantaine d'atome
+      (compteur + journal + ligne de revue), jamais une confirmation fictive ni une clôture silencieuse
+      d'un ajout de tag refusé ; 5xx/réseau lèvent déjà `AtomsApiDown` côté client (reprise idempotente).
+    """
+    status = 0
+    for _attempt in range(RESOLVE_RACE_RETRIES):
+        status = _confirm(api, incumbent, payload)
+        if 200 <= status < 300:
+            totals.bump("atoms_confirmed")
+            return "confirmed"
+        if status != 409:
+            break
+        fresh = api.get_by_key(payload["scope"], incumbent["key"])
+        if fresh is None or policy.normalize_value(fresh.get("value") or "") != \
+           policy.normalize_value(payload["value"]):
+            break
+        incumbent = fresh
+    totals.bump("atoms_quarantined")
+    _log("dispose.confirm_refused", status=status, scope_sha8=sha8(payload["scope"]),
+         key_sha8=key_sha8(payload["key"]))
+    await review_queue.insert_review_row(
+        db, run_ref, conversation_uid, "atom_quarantine", payload,
+        _incumbent_id(incumbent), payload["scope"], payload["kind"])
+    return "quarantined"
+
+
 async def _resolve_against(db, incumbent: dict[str, Any], payload: dict[str, Any],
                            totals: DisposeTotals, api, *, run_ref: str,
-                           conversation_uid: str) -> str:
+                           conversation_uid: str, proof_at: Any = _NO_GUARD) -> str:
     """Résolution OBLIGATOIRE contre un incumbent actif (design §4).
 
     Retourne la disposition : 'confirmed' | 'superseded' | 'kept' | 'quarantined'.
@@ -219,13 +326,34 @@ async def _resolve_against(db, incumbent: dict[str, Any], payload: dict[str, Any
 
     if policy.normalize_value(incumbent.get("value") or "") == \
        policy.normalize_value(payload["value"]):
-        api.confirm_unchanged(incumbent)
-        totals.bump("atoms_confirmed")
-        return "confirmed"
+        return await _confirm_or_quarantine(
+            db, incumbent, payload, totals, api,
+            run_ref=run_ref, conversation_uid=conversation_uid)
 
     inc_score = incumbent.get("confidence_score")
     if payload["confidence_score"] >= (inc_score if inc_score is not None else 0):
+        if _supersede_review_enabled():
+            # Mode rattrapage : AUCUN remplacement appliqué, l'incumbent reste actif ; la valeur proposée
+            # reste dans la ligne de revue (assainie/masquée par `review_queue._sanitize`).
+            totals.bump("atoms_quarantined")
+            _log("dispose.supersede_review", scope_sha8=sha8(payload["scope"]), key_sha8=key_sha8(payload["key"]))
+            await review_queue.insert_review_row(
+                db, run_ref, conversation_uid, "atom_quarantine",
+                {**payload, "quarantine_detail": "supersede_review"},
+                _incumbent_id(incumbent), payload["scope"], payload["kind"])
+            return "quarantined"
         for attempt in range(RESOLVE_RACE_RETRIES):
+            if _is_stale_supersede(incumbent, proof_at):
+                # Incumbent d'une autre conversation plus récente (ou date inconnue) : pas de perte,
+                # quarantaine revue (détail `stale_supersede`), l'incumbent reste actif.
+                totals.bump("atoms_quarantined")
+                _log("dispose.stale_supersede", scope_sha8=sha8(payload["scope"]),
+                     key_sha8=key_sha8(payload["key"]))
+                await review_queue.insert_review_row(
+                    db, run_ref, conversation_uid, "atom_quarantine",
+                    {**payload, "quarantine_detail": "stale_supersede"},
+                    _incumbent_id(incumbent), payload["scope"], payload["kind"])
+                return "quarantined"
             status, _body = api.supersede(
                 str(incumbent["id"]),
                 new_value=payload["value"],
@@ -233,6 +361,7 @@ async def _resolve_against(db, incumbent: dict[str, Any], payload: dict[str, Any
                 new_confidence_score=payload["confidence_score"],
                 new_node_id=payload["node_id"],
                 new_source_ref=payload["source_ref"],
+                **_tags_kwargs(incumbent, payload, "new_tags"),
             )
             if status in (200, 201):
                 totals.bump("atoms_superseded")
@@ -245,9 +374,9 @@ async def _resolve_against(db, incumbent: dict[str, Any], payload: dict[str, Any
                 incumbent = fresh
                 if policy.normalize_value(incumbent.get("value") or "") == \
                    policy.normalize_value(payload["value"]):
-                    api.confirm_unchanged(incumbent)
-                    totals.bump("atoms_confirmed")
-                    return "confirmed"
+                    return await _confirm_or_quarantine(
+                        db, incumbent, payload, totals, api,
+                        run_ref=run_ref, conversation_uid=conversation_uid)
                 continue
             break  # 4xx inattendu -> quarantaine d'atome
         totals.bump("atoms_quarantined")
@@ -270,7 +399,7 @@ async def _resolve_against(db, incumbent: dict[str, Any], payload: dict[str, Any
 
 async def _dispose_atom(db, atom: dict[str, Any], payload: dict[str, Any],
                         totals: DisposeTotals, api, *, run_ref: str,
-                        conversation_uid: str) -> str:
+                        conversation_uid: str, proof_at: Any = _NO_GUARD) -> str:
     """Un atome validé politique -> disposition terminale. Chaque quarantaine
     alimente `arac.digestion_review_queue` (best-effort)."""
     # 1. Hint explicite du LLM : mise à jour d'un fait connu (ALREADY-KNOWN).
@@ -280,7 +409,8 @@ async def _dispose_atom(db, atom: dict[str, Any], payload: dict[str, Any],
         if incumbent is not None:
             return await _resolve_against(
                 db, incumbent, payload, totals, api,
-                run_ref=run_ref, conversation_uid=conversation_uid)
+                run_ref=run_ref, conversation_uid=conversation_uid,
+            proof_at=proof_at)
         # hint pointant dans le vide -> POST normal.
 
     # 2. Backstop sémantique : un quasi-doublon sous une AUTRE clé se résout
@@ -311,7 +441,8 @@ async def _dispose_atom(db, atom: dict[str, Any], payload: dict[str, Any],
                 try:
                     action = await _resolve_against(
                         db, incumbent, payload, totals, api,
-                        run_ref=run_ref, conversation_uid=conversation_uid)
+                        run_ref=run_ref, conversation_uid=conversation_uid,
+                        proof_at=proof_at)
                 finally:
                     _log("dispose.semantic_dup", space="v1",
                          distance=h.get("distance"),
@@ -343,7 +474,8 @@ async def _dispose_atom(db, atom: dict[str, Any], payload: dict[str, Any],
             return "quarantined"
         return await _resolve_against(
             db, incumbent, payload, totals, api,
-            run_ref=run_ref, conversation_uid=conversation_uid)
+            run_ref=run_ref, conversation_uid=conversation_uid,
+                proof_at=proof_at)
     # 422/4xx : dérive de contrat malgré policy_check -> quarantaine d'atome.
     # Clé en sha8 + corps ASSAINI (invariant I5 / V0.107) : le 422
     # pydantic-v2 par défaut écho la valeur soumise dans `detail[i].input`
@@ -358,9 +490,41 @@ async def _dispose_atom(db, atom: dict[str, Any], payload: dict[str, Any],
     return "quarantined"
 
 
+def _secret_patterns(atom: dict[str, Any]) -> list[str]:
+    """Motifs de secret détectés dans l'atome pris COMME STRUCTURE (champs texte + facettes de contexte
+    reliées à la valeur ; noms seulement, jamais la valeur). Vide = rien de suspect."""
+    return secret_filter.detect_atom(atom)
+
+
+def suspect_metadata(atom: dict[str, Any], patterns: list[str], *,
+                     conversation_uid: str | None = None,
+                     atom_index: int | None = None) -> dict[str, Any]:
+    """Un atome suspect n'est JAMAIS conservé, même partiellement masqué : seulement des MÉTADONNÉES
+    sûres et une RÉFÉRENCE DE PROVENANCE (conversation_uid + rang de l'atome) — AUCUNE empreinte de la
+    clé, de la valeur ni de la justification (un hash d'un code court se retrouve par énumération).
+    kind uniquement s'il est dans la liste fermée. Sert à la review queue, aux dispositions, aux archives."""
+    kind = atom.get("kind")
+    out: dict[str, Any] = {
+        "redacted": True,
+        "quarantine_detail": "secret_suspect",
+        "secret_patterns": list(patterns),
+        "kind": kind if isinstance(kind, str) and kind in ALLOWED_KINDS else "unknown",
+    }
+    if conversation_uid is not None:
+        out["conversation_uid"] = conversation_uid
+    if atom_index is not None:
+        out["atom_index"] = atom_index
+    conf = atom.get("confidence_score")
+    if isinstance(conf, int) and not isinstance(conf, bool):
+        out["confidence_score"] = conf
+    out["n_tags"] = len(atom.get("tags") or []) if isinstance(atom.get("tags"), list) else 0
+    return out
+
+
 async def _dispose_covered(
     db, conv: dict[str, Any], uid: str, meta: dict[str, Any], atoms: list[Any],
     totals: DisposeTotals, api, *, run_ref: str, node_id: str, valid_scopes: frozenset[str],
+    secret_filter_enabled: bool = False,
 ) -> dict[str, Any]:
     """Conversation COVERED (atoms non-vide) : dispose chaque atome puis
     avance le curseur au max PRÉSENTÉ. Retourne l'entrée `progress[uid]`.
@@ -368,7 +532,26 @@ async def _dispose_covered(
     Chaque `policy_skip` alimente `arac.digestion_review_queue` (best-effort) — l'atome brut du LLM (pas encore `finalize_atom`,
     puisque rejeté AVANT construction du payload POST)."""
     dispositions: list[dict[str, Any]] = []
-    for atom in atoms:
+    progress_secret = {"blocked": 0}
+    for atom_index, atom in enumerate(atoms):
+        # Contrôle STRUCTUREL du secret AVANT la politique et AVANT finalize_atom (même un atome
+        # sous le seuil / rejeté par la politique ne laisse aucune clé ni valeur secrète dans
+        # `dispositions` ni dans la review queue) : seulement métadonnées + empreintes.
+        patterns = _secret_patterns(atom) if secret_filter_enabled else []
+        if patterns:
+            totals.bump("atoms_quarantined")
+            progress_secret["blocked"] += 1
+            meta_atom = suspect_metadata(atom, patterns, conversation_uid=uid, atom_index=atom_index)
+            dispositions.append({"atom_index": atom_index,
+                                 "disposition": "quarantined:secret_suspect"})
+            _log("dispose.secret_suspect", conversation_uid=uid,
+                 atom_index=atom_index, patterns=patterns)
+            scope = atom.get("scope")
+            await review_queue.insert_review_row(
+                db, run_ref, uid, "atom_quarantine", meta_atom, None,
+                scope if isinstance(scope, str) and scope in valid_scopes else "unknown",
+                meta_atom["kind"])
+            continue
         verdict = policy.check_atom(atom, valid_scopes=valid_scopes)
         if not verdict.ok:
             totals.bump("atoms_policy_skips")
@@ -383,7 +566,9 @@ async def _dispose_covered(
             conversation_uid=uid, source_type=meta.get("source_type", ""))
         outcome = await _dispose_atom(
             db, atom, payload, totals, api,
-            run_ref=run_ref, conversation_uid=uid)
+            run_ref=run_ref, conversation_uid=uid,
+            # table `msg_dates` absente (appelant hors pack) = garde inactive ; pack.py la pose toujours.
+            proof_at=_proof_at(meta, atom))
         dispositions.append({"key": payload["key"], "disposition": outcome})
 
     # Tous les atomes de la conversation ont une disposition TERMINALE
@@ -398,8 +583,11 @@ async def _dispose_covered(
     totals.bump("coverage_covered")
     _log("dispose.conversation_done", conversation_uid=uid,
          n_atoms=len(dispositions), cursor=meta["max_id"], coverage="covered")
-    return {"dispositions": dispositions, "cursor": int(meta["max_id"]),
-            "coverage": "covered"}
+    entry = {"dispositions": dispositions, "cursor": int(meta["max_id"]),
+             "coverage": "covered"}
+    if progress_secret["blocked"]:
+        entry["secrets_blocked"] = progress_secret["blocked"]
+    return entry
 
 
 async def _dispose_no_new_knowledge(
@@ -563,6 +751,7 @@ async def dispose_document(
     node_id: str = "arac-curator",
     valid_scopes: frozenset[str],
     api=default_api,
+    secret_filter_enabled: bool = False,
 ) -> tuple[DisposeTotals, dict[str, Any]]:
     """Applique le document. Retourne (totals, progress_par_conversation).
 
@@ -593,7 +782,8 @@ async def dispose_document(
         if atoms:
             progress[uid] = await _dispose_covered(
                 db, conv, uid, meta, atoms, totals, api,
-                run_ref=run_ref, node_id=node_id, valid_scopes=valid_scopes)
+                run_ref=run_ref, node_id=node_id, valid_scopes=valid_scopes,
+                secret_filter_enabled=secret_filter_enabled)
         elif conv.get("no_new_knowledge") is True:
             progress[uid] = await _dispose_no_new_knowledge(db, uid, meta, totals)
         else:

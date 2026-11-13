@@ -274,6 +274,29 @@ variables = [
 
 [[groupe]]
 raison = """
+Les options de la relecture en DEUX PASSES et du FILTRE DE SECRETS de la
+digestion, et les réglages des gardes qui les accompagnent. Les drapeaux
+ARAC_CORTEX_TWO_PASS et ARAC_CORTEX_SECRET_FILTER sont opt-in (défaut : une
+seule passe, sans filtre) ; les gardes ARAC_CORTEX_P1_* sont actives par
+défaut, ces variables ne règlent que leurs seuils. Elles ne figurent pas dans
+`.env.example` parce qu'un installateur n'a pas à les poser pour que le
+produit fonctionne ; on les active en connaissance de cause (voir
+`docs/CONFIGURATION.md`), après un rejeu à blanc. Les réglages de délai et
+de mise en parking qui les accompagnent n'ont de sens qu'une fois le mode
+deux passes observé sur un cerveau réel.
+"""
+variables = [
+  "ARAC_CORTEX_TWO_PASS", "ARAC_CORTEX_TWO_PASS_MAX_SEC",
+  "ARAC_CORTEX_TWO_PASS_PACK_BUDGET", "ARAC_CORTEX_SECRET_FILTER",
+  "ARAC_CORTEX_SUPERSEDE_REVIEW", "ARAC_CORTEX_DISPOSE_MARGIN_SEC",
+  "ARAC_CORTEX_START_TIMEOUT_SEC", "ARAC_CORTEX_P1_BACKOFF_BASE_SEC",
+  "ARAC_CORTEX_P1_FAIL_PARK_AFTER", "ARAC_CORTEX_P1_PARK_TTL_SEC",
+  "ARAC_CORTEX_P1_QUARANTINE_PARK_AFTER",
+]
+
+
+[[groupe]]
+raison = """
 Drapeaux d'EXPÉRIMENTATION, tous à l'arrêt par défaut. Ils servent à faire
 tourner un mécanisme en double, sans effet visible, pour comparer ce qu'il
 aurait produit. Les documenter en première page inviterait à les armer ; or

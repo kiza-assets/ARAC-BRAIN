@@ -255,6 +255,7 @@ async def run_claude_subprocess(
     mission_logger: "MissionLogger | None" = None,
     no_tools: bool = False,
     system_prompt: str | None = None,
+    extra_args: tuple[str, ...] = (),
 ) -> dict[str, Any]:
     """Exécute `claude -p` headless avec restrictions D.1 MVP + capture D.4.
 
@@ -303,6 +304,10 @@ async def run_claude_subprocess(
         "acceptEdits",
     ]
 
+    if extra_args:
+        # Options CLI supplémentaires de l'appelant (ex. rejeu à blanc : `--no-session-persistence`).
+        # Défaut vide = commande strictement inchangée.
+        cmd.extend(extra_args)
     if system_prompt:
         # Cortex V3 : REMPLACE le system prompt par défaut (le subprocess n'est
         # plus « Claude Code » — leçon du receipt #2 : sans ça, le modèle

@@ -286,7 +286,7 @@ async def test_source_fair_on_budget_starved_head_still_serves_second_source(
     msgs = {cid: [_msg(1, body)] for cid in ("s1", "s2", "m1")}
     curator_lib.conversations, curator_lib.messages_by_conv = convs, msgs
     header = len("## conversation spawn-1 (source=claude_code)")
-    cost = len(f"[id=1] user: {body}")
+    cost = len(f"[id=1] user (date inconnue): {body}")
     built = await _build((header + cost) * 2 + 10)
     uids = [p["uid"] for p in built["pack_meta"]]
     assert uids[:2] == ["spawn-1", "mac-1c"]
@@ -304,7 +304,7 @@ async def test_drop_empty_off_empties_still_rendered(curator_lib, monkeypatch):
     curator_lib.conversations = [_conv("c1", "conv-1")]
     curator_lib.messages_by_conv = {"c1": [_msg(1, ""), _msg(2, "utile")]}
     built = await _build(10_000)
-    assert "[id=1] user: " in built["conversations_block"]
+    assert "[id=1] user (date inconnue): " in built["conversations_block"]
     assert built["presented"]["conv-1"]["message_ids"] == {1, 2}
 
 
@@ -319,7 +319,7 @@ async def test_drop_empty_on_skips_render_but_covers_ids(curator_lib, monkeypatc
     built = await _build(10_000)
     assert "[id=1]" not in built["conversations_block"]
     assert "[id=3]" not in built["conversations_block"]
-    assert "[id=2] user: utile" in built["conversations_block"]
+    assert "[id=2] user (date inconnue): utile" in built["conversations_block"]
     assert built["presented"]["conv-1"]["max_id"] == 3, \
         "la queue de vides est couverte par le curseur"
     # Fix round-1 (finding 7) : seuls les ids RENDUS sont citables — un id
@@ -334,7 +334,7 @@ async def test_drop_empty_capacity_gain_more_content_fits(curator_lib, monkeypat
     convs = [_conv("c1", "conv-1")]
     rows = [_msg(i, "") for i in range(1, 40)] + [_msg(40, "signal utile")]
     budget = len("## conversation conv-1 (source=claude_code)") \
-        + len("[id=40] user: signal utile") + 5
+        + len("[id=40] user (date inconnue): signal utile") + 5
 
     monkeypatch.setenv("ARAC_PACK_DROP_EMPTY", "1")
     curator_lib.conversations, curator_lib.messages_by_conv = convs, {"c1": rows}
