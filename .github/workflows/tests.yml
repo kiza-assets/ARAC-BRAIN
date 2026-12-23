@@ -40,7 +40,9 @@ concurrency:
 jobs:
   suite:
     name: suite hermétique
-    runs-on: ubuntu-latest
+    # Figé, comme dans acceptance.yml : sur 26.04, deux tests du garde hermétique
+    # échouent (voir CHANGELOG 1.2.1, « Connu et non résolu »).
+    runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v4

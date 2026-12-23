@@ -50,6 +50,8 @@ migration.
   avoir payé la première passe. Les tests ne le voyaient pas, leur double étant plus permissif
   que l'original ; un test confronte maintenant chaque appel à la vraie signature. Le chemin
   de bout en bout avec un vrai modèle reste **écrit, non exercé**.
+- **Tests : la suite passe avec le SDK OpenAI 3.x** comme avec le 2.x. Trois tests fabriquaient
+  une fausse réponse HTTP que la version 3 refuse.
 
 ### Connu et non résolu
 
@@ -58,6 +60,9 @@ migration.
   `kept_lower_confidence`), à relire à la main.
 - Les noms de mois reconnus dans les clés sont français. Une clé datée en chiffres est
   reconnue dans toutes les langues.
+- La suite est exercée sur Ubuntu 24.04. Sur un exécuteur GitHub en 26.04, deux tests de
+  `tests/test_la_porte_du_sous_processus_est_fermee.py` échouent : ils jugent les commandes
+  du système (`cat`, `head`…), pas le cerveau.
 
 ## [1.2.0] — 2026-11-13
 

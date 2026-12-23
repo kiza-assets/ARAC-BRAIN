@@ -19,10 +19,16 @@ from __future__ import annotations
 import os
 from unittest.mock import AsyncMock, Mock
 
+import httpx
 import pytest
 from openai import AuthenticationError, RateLimitError
 
 from app.services.embeddings import embed
+
+
+def _reponse_http(code: int) -> httpx.Response:
+    """Une vraie réponse : le SDK 3.x lit les en-têtes de la requête d'origine."""
+    return httpx.Response(code, request=httpx.Request("POST", "https://example.com/v1/embeddings"))
 
 
 # ============================================================================
@@ -75,7 +81,7 @@ async def test_embed_retries_on_rate_limit(monkeypatch, mock_openai_response):
     client = AsyncMock()
     rate_limit_error = RateLimitError(
         message="rate limited",
-        response=Mock(status_code=429),
+        response=_reponse_http(429),
         body=None,
     )
     client.embeddings.create = AsyncMock(
@@ -94,7 +100,7 @@ async def test_embed_retries_exhausted_raises(monkeypatch):
     client = AsyncMock()
     rate_limit_error = RateLimitError(
         message="rate limited",
-        response=Mock(status_code=429),
+        response=_reponse_http(429),
         body=None,
     )
     # On en met 5 pour vérifier que tenacity arrête bien après 3
@@ -112,7 +118,7 @@ async def test_embed_fails_fast_on_auth_error(monkeypatch):
     client = AsyncMock()
     auth_error = AuthenticationError(
         message="invalid api key",
-        response=Mock(status_code=401),
+        response=_reponse_http(401),
         body=None,
     )
     client.embeddings.create = AsyncMock(side_effect=auth_error)
