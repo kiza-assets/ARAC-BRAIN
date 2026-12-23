@@ -805,12 +805,17 @@ class SpendGuard:
     # -- Classification de la sortie d'un spawn (arrêt propre sur quota) -----
 
     def classify_output(self, *, stdout: str | None, stderr: str | None,
-                        exit_code: int) -> dict[str, Any]:
+                        exit_code: int, stdout_is_contract: bool = False) -> dict[str, Any]:
         """Détecte l'épuisement de quota/session. En batch sobre, on NE fait PAS
         de pacing 6h : on ARRÊTE proprement le run (le timer relancera plus tard,
         sous intervalle mini). Renvoie {'quota_hit': bool, 'stop': bool, 'kind'}.
+
+        `stdout_is_contract` : True quand le stdout (exit 0) a été extrait comme
+        objet JSON du contrat. C'est alors une RÉPONSE, pas une erreur du CLI :
+        seul stderr est lu. Un montant de 429 € n'est pas un HTTP 429 : sans cette
+        distinction, le pack qui le contient est rejeté et re-présenté sans fin.
         """
-        blob = f"{stdout or ''}\n{stderr or ''}"
+        blob = (stderr or '') if stdout_is_contract else f"{stdout or ''}\n{stderr or ''}"
         kind = quota_guard.classify_error(blob)
         quota_hit = kind == "quota"
         # quota OU erreur dure/timeout → stop du run (checkpoint via ledger,

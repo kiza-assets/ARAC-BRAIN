@@ -600,7 +600,7 @@ async def _two_pass_second_pass(
         candidate_document=stdout1)
     est2 = count_tokens(system2) + count_tokens(prompt2)
     trace["est_tokens_p2"] = est2
-    gate2 = guard.before_spawn(est2, est_items=0)
+    gate2 = guard.before_spawn(est2)
     if not gate2.allowed:
         return _fallback(f"guard:{gate2.code}")
     # items=0 : les conversations ne sont comptées qu'UNE fois par run (passe 1).
@@ -628,8 +628,6 @@ async def _two_pass_second_pass(
                                  stdout_is_contract=doc2_ok)
     if doc2_ok and not cls2.get("stop"):
         return out2, trace
-    if cls2.get("quota_hit"):
-        guard.record_quota_hit("two_pass_p2")
     if cls2.get("stop"):
         reason = f"p2_{cls2.get('kind')}"
     elif not res2.get("ok"):
@@ -1350,8 +1348,18 @@ async def run_cycle() -> int:
             model=model, no_tools=True, system_prompt=system_prompt)
         dur1 = time.monotonic() - t0
 
+        # Un stdout dont le contrat s'extrait est une réponse, pas une erreur du
+        # CLI, même si les atomes parlent de « 429 » ou de « limite ».
+        stdout_is_contract = False
+        if res.get("ok") and res.get("exit_code") == 0:
+            try:
+                contract.extract_json_object(res.get("stdout") or "")
+                stdout_is_contract = True
+            except (contract.ContractError, ValueError):
+                stdout_is_contract = False
         cls = guard.classify_output(stdout=res.get("stdout"), stderr=res.get("stderr"),
-                                    exit_code=res.get("exit_code", -1))
+                                    exit_code=res.get("exit_code", -1),
+                                    stdout_is_contract=stdout_is_contract)
         if not res.get("ok") or cls["stop"]:
             reason = f"spawn:{cls['kind']}" if cls["stop"] else \
                      f"spawn:exit_{res.get('exit_code')}"

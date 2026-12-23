@@ -104,7 +104,7 @@ async def test_deux_passes_nominal_budget_pack_items_comptes_une_fois(tp):
     guard = FakeSpendGuard.instances[0]
     (est1, n1), (est2, n2) = [(t, i) for t, i in guard.record_spawn_calls]
     assert n1 == 1 and n2 == 0, "items comptés UNE seule fois par run"
-    assert guard.before_spawn_calls[-1] == (est2, 0)
+    assert guard.before_spawn_calls[-1] == est2
     assert len(tp.dispose) == 1 and tp.dispose[0][0]["audit_summary"] == "P2"
     assert tp.dispose[0][1]["secret_filter_enabled"] is True
     tr = _last_progress()["_two_pass"]
@@ -180,7 +180,7 @@ async def test_passe2_contrat_invalide_repli_sur_passe1(tp):
     assert _last_progress()["_two_pass"]["two_pass_fallback"] == "p2_invalid_contract"
 
 
-async def test_passe2_quota_repli_et_cooldown(tp):
+async def test_passe2_quota_repli_sur_la_passe_1(tp):
     tp.script = [{"out": _doc("P1")}, {"out": "", "exit": 1}]
     calls = {"n": 0}
     orig = FakeSpendGuard.classify_output
@@ -196,7 +196,6 @@ async def test_passe2_quota_repli_et_cooldown(tp):
         await cycle.run_cycle()
     finally:
         FakeSpendGuard.classify_output = orig
-    assert FakeSpendGuard.instances[0].record_quota_hit_calls == ["two_pass_p2"]
     assert tp.dispose[0][0]["audit_summary"] == "P1"
     assert _last_progress()["_two_pass"]["two_pass_fallback"] == "p2_quota"
 
@@ -215,7 +214,7 @@ async def test_garde_pose_la_projection_des_deux_passes(tp):
     tp.script = [{"out": _doc("P1")}, {"out": _doc("P2")}]
     await cycle.run_cycle()
     est1 = FakeSpendGuard.instances[0].record_spawn_calls[0][0]
-    gate_est, _items = FakeSpendGuard.instances[0].before_spawn_calls[0]  # le guard public n'a pas d'est_items
+    gate_est = FakeSpendGuard.instances[0].before_spawn_calls[0]
     proj2 = est1 + cycle._TWO_PASS_P2_OVERHEAD + cycle._TWO_PASS_CANDIDATE_MAX_TOKENS
     assert gate_est == est1 + proj2
 
@@ -224,7 +223,7 @@ async def test_passe2_refusee_par_le_guard_repli(tp, monkeypatch):
     tp.script = [{"out": _doc("P1")}]
     calls = {"n": 0}
 
-    def before_spawn(self, est, est_items=0):
+    def before_spawn(self, est):
         calls["n"] += 1
         ok = calls["n"] == 1
         return SimpleNamespace(allowed=ok, code="ok" if ok else "run_tokens_cap", remede="")

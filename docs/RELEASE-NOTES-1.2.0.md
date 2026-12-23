@@ -1,4 +1,4 @@
-# ARAC BRAIN — notes de version 1.2.0 (non publiée)
+# ARAC BRAIN — notes de version 1.2.0
 
 *Relecture « portrait » en deux passes et filtre de secrets, en option.*
 

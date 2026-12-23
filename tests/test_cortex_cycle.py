@@ -642,10 +642,8 @@ class FakeSpendGuard:
         self.config = config
         self.ledger = ledger
         self.open_run_called = False
-        self.before_spawn_calls: list[tuple] = []
+        self.before_spawn_calls: list[int] = []
         self.record_spawn_calls: list[tuple] = []
-        self.record_quota_hit_calls: list[str] = []
-        self.clear_quota_cooldown_calls = 0
         self.classify_output_calls: list[dict] = []
         FakeSpendGuard.instances.append(self)
 
@@ -654,8 +652,8 @@ class FakeSpendGuard:
         return SimpleNamespace(allowed=self.open_allowed,
                                code="ok" if self.open_allowed else "blocked", remede="")
 
-    def before_spawn(self, est, est_items=0):
-        self.before_spawn_calls.append((est, est_items))
+    def before_spawn(self, est):
+        self.before_spawn_calls.append(est)
         return SimpleNamespace(allowed=self.before_spawn_allowed,
                                code="ok" if self.before_spawn_allowed else "blocked", remede="")
 
@@ -668,13 +666,6 @@ class FakeSpendGuard:
             {"stdout": stdout, "stderr": stderr, "exit_code": exit_code,
              "stdout_is_contract": stdout_is_contract})
         return self.classify_result
-
-    def record_quota_hit(self, detail):
-        self.record_quota_hit_calls.append(detail)
-        return {}
-
-    def clear_quota_cooldown(self):
-        self.clear_quota_cooldown_calls += 1
 
 
 @pytest.fixture()

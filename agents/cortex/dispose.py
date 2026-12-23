@@ -57,7 +57,9 @@ from agents.cortex import review_queue, secret_filter
 # module par un double, et le placeholder doit rester le vrai.
 from agents.cortex.review_queue import PLACEHOLDER_SCOPE
 from app.journal import sha8
-from agents.cortex.dedup_thresholds import get_threshold, is_ceremony_key, key_sha8
+from agents.cortex.dedup_thresholds import (
+    faits_distincts, get_threshold, is_ceremony_key, key_sha8,
+)
 from app.journal import sha8
 from agents.lib import curator_lib_v2
 
@@ -424,6 +426,12 @@ async def _dispose_atom(db, atom: dict[str, Any], payload: dict[str, Any],
         if (h.get("kind") == payload["kind"]
                 and h.get("key") != payload["key"]
                 and float(h.get("distance", 1.0)) <= SEMANTIC_DISTANCE_MAX):
+            if faits_distincts(payload["key"], h.get("key")):
+                # Autre mois, autre numéro : un fait de plus, pas une copie.
+                _log("dispose.semantic_distinct", distance=h.get("distance"),
+                     key_candidate_sha8=key_sha8(payload["key"]),
+                     key_incumbent_sha8=key_sha8(h.get("key")))
+                continue
             incumbent = api.get_by_key(h["scope"], h["key"])
             if incumbent is not None:
                 # Log d'armement B : CHAQUE tir du backstop est

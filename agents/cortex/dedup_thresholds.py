@@ -68,6 +68,40 @@ def is_ceremony_key(key: object) -> bool:
     return isinstance(key, str) and CEREMONY_RE.match(key) is not None
 
 
+_MOIS_RE = re.compile(
+    r"(?<![a-z])(janvier|janv|fevrier|fevr|mars|avril|mai|juin|juillet|juil|aout|"
+    r"septembre|sept|octobre|oct|novembre|nov|decembre|dec)(?![a-z])"
+)
+_TRIMESTRE_RE = re.compile(r"(?<![a-z0-9])t[1-4](?![a-z0-9])")
+# Deux chiffres et plus, isolés : une date, un numéro de réservation ou de contrat.
+# Ni un numéro de rue suivi d'une lettre, ni un rang (« 1er »), ni les chiffres
+# d'un identifiant hexadécimal.
+_NOMBRE_RE = re.compile(r"(?<![a-z0-9])\d{2,}(?![a-z0-9])")
+
+
+def _reperes(key: str) -> tuple[str, ...]:
+    """Ce qui date ou numérote un fait dans sa clé, dans l'ordre de la clé."""
+    k = key.lower()
+    trouves = [(m.start(), m.group(0)) for rx in (_MOIS_RE, _TRIMESTRE_RE, _NOMBRE_RE)
+               for m in rx.finditer(k)]
+    return tuple(texte for _, texte in sorted(trouves))
+
+
+def faits_distincts(a: object, b: object) -> bool:
+    """True si deux clés désignent des faits DIFFÉRENTS malgré un texte proche :
+    chacune porte un repère (date, trimestre, numéro) et ces repères diffèrent.
+
+    Deux relevés de deux mois ont un texte presque identique et ne sont pas des
+    copies : sans cette règle, une série mensuelle ne garde que son premier mois.
+    Si une seule des deux clés porte un repère, on ne sait pas : la règle
+    historique s'applique.
+    """
+    if not isinstance(a, str) or not isinstance(b, str):
+        return False
+    ra, rb = _reperes(a), _reperes(b)
+    return bool(ra) and bool(rb) and ra != rb
+
+
 def key_sha8(key: object) -> str:
     """Empreinte sha8 (8 hex de sha256) d'une clé d'atome, pour TOUT
     log/receipt/artefact (invariant I5 de + règle V0.107).

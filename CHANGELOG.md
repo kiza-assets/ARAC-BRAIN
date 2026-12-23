@@ -18,7 +18,7 @@ Rubriques employées : **Ajouté**, **Modifié**, **Corrigé**, **Retiré**, **S
 
 > **Les numéros de ce journal ne sont pas tous ceux de `pyproject.toml`.** La version
 > **1.0.0** a été publiée (étiquette du 2026-08-14) et `pyproject.toml` porte désormais le
-> numéro de la version courante (1.2.0, non publiée). Les entrées **0.1.x** ci-dessous, plus anciennes,
+> numéro de la version courante (1.2.1). Les entrées **0.1.x** ci-dessous, plus anciennes,
 > numérotent en revanche des **lots de travail** antérieurs à cette publication, pas des
 > versions : elles n'ont jamais été publiées sous ces numéros. C'est dit ici pour qu'un lecteur qui compare
 > les deux et trouve un écart sache lequel des deux ment — aucun : ils ne comptent pas la
@@ -26,7 +26,40 @@ Rubriques employées : **Ajouté**, **Modifié**, **Corrigé**, **Retiré**, **S
 
 ---
 
-## [1.2.0] — non publiée
+## [1.2.1] — 2026-12-23
+
+Version corrective du curateur. Notes de version :
+[`docs/RELEASE-NOTES-1.2.1.md`](docs/RELEASE-NOTES-1.2.1.md). Aucun réglage nouveau, aucune
+migration.
+
+### Corrigé
+
+- **Un nombre 429 dans une réponse valide était lu comme « forfait épuisé ».** La détection de
+  quota cherchait ses motifs (dont le code HTTP 429) dans tout ce que rend le CLI, réponse du
+  modèle comprise. Un atome portant un montant de 429 faisait rejeter le passage, sans avancer
+  les curseurs : le même pack revenait à chaque cycle, indéfiniment, et chaque essai était
+  payé. Désormais, quand le contrat JSON s'extrait du stdout d'un appel réussi, seul stderr
+  est examiné. Exercé sur une installation réelle : un pack bloqué de cette façon est passé.
+- **Deux faits de dates ou de numéros différents étaient pris pour des doublons.** Le contrôle
+  de ressemblance écartait un relevé mensuel parce que son texte était presque celui du mois
+  d'avant. Si les deux clés portent une date, un trimestre ou un numéro et que ces repères
+  diffèrent, l'atome est créé. Même repère, ou une seule clé datée : règle inchangée. Exercé
+  sur une installation réelle.
+- **Le mode deux passes (`ARAC_CORTEX_TWO_PASS=1`) ne pouvait pas aboutir en 1.2.0** : le cycle
+  appelait le garde-dépense avec des arguments et une méthode qu'il n'a pas, et tombait après
+  avoir payé la première passe. Les tests ne le voyaient pas, leur double étant plus permissif
+  que l'original ; un test confronte maintenant chaque appel à la vraie signature. Le chemin
+  de bout en bout avec un vrai modèle reste **écrit, non exercé**.
+
+### Connu et non résolu
+
+- Les atomes écartés à tort par les versions précédentes ne reviennent pas d'eux-mêmes. Ils
+  sont conservés dans `arac.digestion_review_queue` (`drop_reason` `atom_quarantine` ou
+  `kept_lower_confidence`), à relire à la main.
+- Les noms de mois reconnus dans les clés sont français. Une clé datée en chiffres est
+  reconnue dans toutes les langues.
+
+## [1.2.0] — 2026-11-13
 
 Lot **relecture « portrait » en deux passes et filtre de secrets**. Notes de version : [`docs/RELEASE-NOTES-1.2.0.md`](docs/RELEASE-NOTES-1.2.0.md). Réglages :
 [`docs/CONFIGURATION.md`](docs/CONFIGURATION.md) section 5. Report à la main d'un delta

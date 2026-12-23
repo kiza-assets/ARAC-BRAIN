@@ -322,7 +322,7 @@ augmenterez quand vous aurez vu trois cycles réussir.**
 Un garde-dépense (`agents/lib/spend_guard.py`) complète l'interrupteur. Armez les deux
 **avant** le premier cycle, pas après la première facture.
 
-### Relecture « portrait » en deux passes, filtre de secrets, date des messages (1.2.0, non publiée)
+### Relecture « portrait » en deux passes, filtre de secrets, date des messages (1.2.0)
 
 Trois ajouts du cortex, **tous désactivés par défaut** (options à activer vous-même) :
 

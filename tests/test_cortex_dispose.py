@@ -784,3 +784,16 @@ async def test_fire_interrupted_by_api_down_still_logs_action_interrupted(cursor
     log, = _semantic_dup_logs(caplog)
     assert log["action"] == "interrupted"
     assert not cursor_lib.advances, "curseur gelé (reprise idempotente)"
+
+
+async def test_autre_mois_est_un_fait_de_plus_pas_un_doublon(cursor_lib):
+    """Deux relevés mensuels au texte quasi identique : le second se crée."""
+    incumbent = {"id": "inc-m", "kind": "gotcha", "key": "compta-2020-01-recettes",
+                 "value": "Recettes de janvier.", "confidence_score": 80, "source_ref": {}}
+    api = FakeApi(
+        recall_hits=[{"kind": "gotcha", "key": "compta-2020-01-recettes",
+                      "scope": "outillage/infrastructure", "distance": 0.03}],
+        by_key={("outillage/infrastructure", "compta-2020-01-recettes"): incumbent})
+    totals, _, _ = await _run(_doc([_atom(key="compta-2020-02-recettes")]), api, cursor_lib)
+    assert totals["atoms_created"] == 1 and totals["atoms_quarantined"] == 0
+    assert len(api.calls["post"]) == 1

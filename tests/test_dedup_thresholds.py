@@ -143,3 +143,27 @@ def test_key_sha8_tolerates_non_str_without_raising():
     """Mêmes chemins d'observabilité que is_ceremony_key : jamais crasher."""
     assert dt.key_sha8(None) == dt.key_sha8("None")
     assert len(dt.key_sha8(42)) == 8
+
+
+# ---------------------------------------------- faits distincts malgré un texte proche
+@pytest.mark.parametrize("a, b", [
+    ("compta-2020-02-loyers", "compta-2020-01-loyers"),
+    ("compta-2020-annee-loyers", "compta-2020-06-loyers"),
+    ("compta-2020-t3-solde", "compta-2020-t2-solde"),
+    ("releve-15-08-15-09", "releve-15-07-15-08"),
+    ("compta-2020-06-contrat-1000001", "compta-2020-06-contrat-1000002"),
+    ("facture-telephone-juillet", "facture-telephone-aout"),
+])
+def test_faits_distincts_autre_date_ou_numero(a, b):
+    assert dt.faits_distincts(a, b) and dt.faits_distincts(b, a)
+
+
+@pytest.mark.parametrize("a, b", [
+    ("compta-2020-02-loyers-total", "compta-2020-02-loyers"),   # même mois
+    ("bureau-3b-2eme-etage", "bureau-3b-entree"),               # aucun repère isolé
+    ("horaires-bureau-2020-10-07", "horaires-bureau"),          # un seul repère
+    ("recette-du-pain", "recette-de-pain"),
+    (None, "compta-2020-02"),
+])
+def test_faits_distincts_laisse_la_regle_historique(a, b):
+    assert not dt.faits_distincts(a, b)
